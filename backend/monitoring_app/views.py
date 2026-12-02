@@ -4641,6 +4641,7 @@ def child_department_detail(request, child_department_id):
                 "date_of_creation": staff_member.date_of_creation,
                 "avatar": (staff_member.avatar.url if staff_member.avatar else None),
                 "positions": [p.name for p in staff_member.positions.all()],
+                "department": staff_member.department.name if staff_member.department else None,
             }
 
         sorted_staff_data = dict(sorted(staff_data.items(), key=lambda item: item[1]["FIO"]))

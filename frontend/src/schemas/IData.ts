@@ -27,6 +27,7 @@ export interface IStaffData {
     date_of_creation: string;
     avatar: string | null;
     positions: string[];
+    department?: string | null;
   };
 }
 export interface IChildDepartmentData {

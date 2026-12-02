@@ -204,7 +204,11 @@ export default function ChildDepartmentPage() {
               index={index}
               to={`/staffDetail/${encodeURIComponent(pin)}`}
               name={staff.FIO || pin}
-              sub={staff.positions.join(", ")}
+              sub={
+                staff.department
+                  ? formatDepartmentName(staff.department)
+                  : staff.positions.join(", ")
+              }
               photo={photoUrl(staff.avatar)}
             />
           ))}
