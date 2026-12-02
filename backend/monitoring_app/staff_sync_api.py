@@ -1,4 +1,4 @@
-"""Запись людей и отделов из Commander: только создание и обновление."""
+"""Запись людей и отделов из Commander: создание, обновление и удаление пустых отделов."""
 
 from django.conf import settings
 from django.db import transaction
@@ -34,6 +34,9 @@ class StaffSyncRequestSerializer(serializers.Serializer):
     archive = serializers.ListField(
         child=serializers.CharField(max_length=32), required=False, default=list, max_length=5000
     )
+    retire = serializers.ListField(
+        child=serializers.CharField(max_length=10), required=False, default=list, max_length=500
+    )
 
 
 class StaffSyncKeyPermission(BasePermission):
@@ -66,10 +69,32 @@ def _sync_departments(rows):
                 parent_id=parent if parent in known_parents else None,
             )
             created += 1
-        elif current.name != row["name"]:
-            ChildDepartment.objects.filter(id=row["code"]).update(name=row["name"])
-            updated += 1
+        else:
+            changes = {}
+            if current.name != row["name"]:
+                changes["name"] = row["name"]
+            parent = row.get("parent_code")
+            if parent in known_parents and parent != row["code"] and current.parent_id != parent:
+                changes["parent_id"] = parent
+            if changes:
+                ChildDepartment.objects.filter(id=row["code"]).update(**changes)
+                updated += 1
     return {"created": created, "updated": updated}
+
+
+def _retire_departments(codes):
+    """Удаляет отделы, если в них нет сотрудников (и архивных) и дочерних отделов."""
+    retired, kept = 0, []
+    for code in codes:
+        busy = (
+            Staff.all_objects.filter(department_id=code).exists()
+            or ChildDepartment.objects.filter(parent_id=code).exists()
+        )
+        if busy:
+            kept.append(code)
+            continue
+        retired += ChildDepartment.objects.filter(id=code).delete()[0]
+    return retired, kept
 
 
 def _sync_people(rows):
@@ -138,10 +163,11 @@ class StaffSyncView(APIView):
         operation_summary="Создать или обновить сотрудников и отделы",
         operation_description=(
             "Для синхронизации из Commander. Отделы создаются по коду, у существующих "
-            "меняется только название. Люди создаются по PIN, у существующих обновляются "
+            "меняются название и родитель. Люди создаются по PIN, у существующих обновляются "
             "имя, фамилия, отдел; архивные возвращаются из архива. PIN из archive "
             "отправляются в архив (удалены из СКУД): строки и посещаемость остаются. "
-            "Ничего не удаляет."
+            "Отделы из retire удаляются, только если в них нет сотрудников, в том числе "
+            "архивных, и дочерних отделов; иначе возвращаются в kept_departments."
         ),
         request_body=StaffSyncRequestSerializer,
         responses={200: "Счётчики и ошибки", 400: "Неверный запрос", 403: "Ключ не разрешён"},
@@ -157,6 +183,14 @@ class StaffSyncView(APIView):
             archived = Staff.objects.filter(pin__in=body["archive"]).update(
                 archived_at=timezone.now()
             )
+            retired, kept = _retire_departments(body["retire"])
         return Response(
-            {"departments": departments, "people": people, "archived": archived, "errors": errors}
+            {
+                "departments": departments,
+                "people": people,
+                "archived": archived,
+                "retired": retired,
+                "kept_departments": kept,
+                "errors": errors,
+            }
         )

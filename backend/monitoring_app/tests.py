@@ -4180,3 +4180,27 @@ class StaffSyncApiTest(APITestCase):
         again = self._post(body)
         self.assertEqual(again.data["departments"], {"created": 0, "updated": 0})
         self.assertEqual(again.data["people"], {"created": 0, "updated": 0, "unarchived": 0})
+
+    def test_moves_group_to_faculty_and_retires_only_empty_departments(self):
+        ChildDepartment.objects.create(id="9857", name="Группа", parent_id="31")
+        ChildDepartment.objects.create(id="10030", name="охрана")
+        ChildDepartment.objects.create(id="10004", name="библиотека")
+        builder = Staff.objects.create(pin="B1", name="Строитель", surname="Х", department_id="10030")
+        archived = Staff.objects.create(pin="T8T", name="Архив", surname="Х", department_id="10004")
+        Staff.all_objects.filter(pk=archived.pk).update(archived_at=timezone.now())
+        ChildDepartment.objects.create(id="10002", name="пустой")
+        body = {
+            "departments": [
+                {"code": "10801", "name": "Общая медицина", "parent_code": None},
+                {"code": "9857", "name": "Группа", "parent_code": "10801"},
+            ],
+            "retire": ["31", "10030", "10004", "10002"],
+        }
+        response = self._post(body)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(ChildDepartment.objects.get(id="9857").parent_id, "10801")
+        self.assertEqual(response.data["retired"], 2)
+        self.assertEqual(response.data["kept_departments"], ["10030", "10004"])
+        self.assertFalse(ChildDepartment.objects.filter(id__in=["31", "10002"]).exists())
+        builder.refresh_from_db()
+        self.assertEqual(builder.department_id, "10030")
