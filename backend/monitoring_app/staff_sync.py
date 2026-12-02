@@ -9,6 +9,7 @@ from django.conf import settings
 from django.db import transaction
 
 from monitoring_app import models
+from monitoring_app.services.staff_csv_import import derive_position_name
 
 logger = logging.getLogger(__name__)
 
@@ -197,14 +198,15 @@ def _bulk_create_staff(
     """
     Создаёт новых сотрудников одним bulk_create и одним bulk для M2M (должности).
 
-    Один запрос за должностью «Сотрудник», один — за отделами по deptCode.
+    Должность выбирается по шаблону pin, как в импорте выгрузки СКУД. Id новых
+    записей читаются заново по pin: MySQL не возвращает их из bulk_create.
+    Сотрудники и должности пишутся в одной транзакции.
 
     Args:
         external_by_pin: Словарь pin -> данные персоны из API.
         to_add_pins: Множество pin для создания.
         result: Словарь результата, в который пишется result["created"].
     """
-    position, _ = models.Position.objects.get_or_create(name="Сотрудник")
     dept_codes = set()
     for pin in to_add_pins:
         person = external_by_pin.get(pin)
@@ -235,13 +237,29 @@ def _bulk_create_staff(
     if not staff_list:
         return
     try:
-        created = models.Staff.objects.bulk_create(staff_list)
-        through_model = models.Staff.positions.through
-        through_model.objects.bulk_create(
-            [through_model(staff_id=s.pk, position_id=position.pk) for s in created]
-        )
-        result["created"] = len(created)
-        logger.info("Staff sync: bulk created %s staff", len(created))
+        positions = {
+            name: models.Position.objects.get_or_create(name=name)[0]
+            for name in {derive_position_name(s.pin) for s in staff_list}
+        }
+        with transaction.atomic():
+            models.Staff.objects.bulk_create(staff_list)
+            ids = dict(
+                models.Staff.all_objects.filter(pin__in=[s.pin for s in staff_list]).values_list(
+                    "pin", "id"
+                )
+            )
+            through_model = models.Staff.positions.through
+            through_model.objects.bulk_create(
+                [
+                    through_model(
+                        staff_id=ids[s.pin],
+                        position_id=positions[derive_position_name(s.pin)].pk,
+                    )
+                    for s in staff_list
+                ]
+            )
+        result["created"] = len(staff_list)
+        logger.info("Staff sync: bulk created %s staff", len(staff_list))
     except Exception as e:
         logger.exception("Bulk create staff failed: %s", e)
         result.setdefault("errors", []).append(str(e))

@@ -4070,3 +4070,33 @@ class AttendanceReportModeToggleAdminTest(TestCase):
 
         self.client.force_login(self.user)
         self.assertContains(self.client.get(changelist), "report-mode__switch")
+
+
+class StaffSyncBulkCreateTest(TestCase):
+    def test_positions_follow_pin_when_bulk_create_returns_no_ids(self):
+        from monitoring_app import staff_sync
+
+        dept = ChildDepartment.objects.create(id="8324", name="СФ24 301 А қ б")
+        original = Staff.objects.bulk_create
+
+        def mysql_like(objs, *args, **kwargs):
+            original(objs, *args, **kwargs)
+            for obj in objs:
+                obj.pk = None
+            return objs
+
+        external = {
+            "S1S": {"pin": "S1S", "name": "Алина", "lastName": "Серикова", "deptCode": "8324"},
+            "T2T": {"pin": "T2T", "name": "Анар", "lastName": "Мукашева", "deptCode": None},
+        }
+        result: Dict[str, Any] = {}
+        with patch.object(Staff.objects, "bulk_create", side_effect=mysql_like):
+            staff_sync._bulk_create_staff(external, set(external), result)
+
+        self.assertEqual(result.get("created"), 2)
+        self.assertNotIn("errors", result)
+        student = Staff.objects.get(pin="S1S")
+        self.assertEqual(student.department, dept)
+        self.assertEqual(list(student.positions.values_list("name", flat=True)), ["Студент"])
+        tutor = Staff.objects.get(pin="T2T")
+        self.assertEqual(list(tutor.positions.values_list("name", flat=True)), ["Сотрудник"])
