@@ -248,6 +248,9 @@ SECRET_KEY = os.getenv("SECRET_KEY")
 SECRET_API = os.getenv("SECRET_API")
 API_URL = os.getenv("API_URL")
 API_KEY = os.getenv("API_KEY")
+STAFF_SYNC_API_KEY_NAMES = tuple(
+    name.strip() for name in os.getenv("STAFF_SYNC_API_KEY_NAMES", "").split(",") if name.strip()
+)
 # Озвучка Face Lab через Edge TTS
 FACE_LAB_EDGE_TTS_VOICE_RU = os.getenv("FACE_LAB_EDGE_TTS_VOICE_RU", "ru-RU-SvetlanaNeural").strip()
 FACE_LAB_EDGE_TTS_VOICE_KK = os.getenv("FACE_LAB_EDGE_TTS_VOICE_KK", "kk-KZ-AigulNeural").strip()

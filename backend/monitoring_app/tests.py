@@ -4116,3 +4116,67 @@ class StaffSyncArchiveTest(TestCase):
         self.assertFalse(Staff.objects.filter(pin="T9T").exists())
         kept = Staff.all_objects.get(pin="T9T", archived_at__isnull=False)
         self.assertEqual(StaffAttendance.objects.filter(staff=kept).count(), 1)
+
+
+@override_settings(STAFF_SYNC_API_KEY_NAMES=("commander-staff-sync",))
+class StaffSyncApiTest(APITestCase):
+    def setUp(self):
+        self.allowed = APIKey.objects.create(key_name="commander-staff-sync", key="allowed-key")
+        APIKey.objects.create(key_name="presence-only", key="presence-key")
+        ChildDepartment.objects.create(id="31", name="ОМ")
+        self.url = reverse("staff-sync")
+
+    def _post(self, body, key="allowed-key"):
+        return self.client.post(self.url, body, format="json", HTTP_X_API_KEY=key)
+
+    def test_other_keys_are_refused(self):
+        self.assertEqual(self._post({"people": []}, key="presence-key").status_code, 403)
+        self.assertEqual(self._post({"people": []}, key="").status_code, 403)
+
+    def test_archive_keeps_staff_and_attendance(self):
+        from monitoring_app.models import StaffAttendance
+
+        gone = Staff.objects.create(pin="T7T", name="Анна", surname="Ли", department_id="31")
+        StaffAttendance.objects.create(staff=gone, date_at=date(2026, 11, 2))
+        response = self._post({"archive": ["T7T"]})
+        self.assertEqual(response.status_code, 200)
+        self.assertEqual(response.json()["archived"], 1)
+        kept = Staff.all_objects.get(pin="T7T")
+        self.assertIsNotNone(kept.archived_at)
+        self.assertEqual(StaffAttendance.objects.filter(staff=kept).count(), 1)
+
+    def test_creates_updates_and_unarchives_without_deleting(self):
+        archived = Staff.objects.create(pin="S2S", name="Старое", surname="Имя", department_id="31")
+        Staff.all_objects.filter(pk=archived.pk).update(archived_at=timezone.now())
+        Staff.objects.create(pin="S3S", name="Не", surname="Трогать", department_id="31")
+        body = {
+            "departments": [{"code": "9857", "name": "М26-401А қ б-А", "parent_code": "31"}],
+            "people": [
+                {"pin": "S1S", "name": "Алина", "surname": "Серикова", "department_code": "9857"},
+                {"pin": "T5T", "name": "Анар", "surname": "Мукашева", "department_code": "31"},
+                {"pin": "S2S", "name": "Новое", "surname": "Имя", "department_code": "9857"},
+                {"pin": "S9S", "name": "Нет", "surname": "Отдела", "department_code": "404"},
+            ],
+        }
+        response = self._post(body)
+        self.assertEqual(response.status_code, 200, response.data)
+        self.assertEqual(response.data["departments"], {"created": 1, "updated": 0})
+        self.assertEqual(response.data["people"], {"created": 2, "updated": 1, "unarchived": 1})
+        self.assertEqual([e["pin"] for e in response.data["errors"]], ["S9S"])
+        self.assertEqual(ChildDepartment.objects.get(id="9857").parent_id, "31")
+        self.assertEqual(
+            list(Staff.objects.get(pin="S1S").positions.values_list("name", flat=True)), ["Студент"]
+        )
+        self.assertEqual(
+            list(Staff.objects.get(pin="T5T").positions.values_list("name", flat=True)),
+            ["Сотрудник"],
+        )
+        moved = Staff.objects.get(pin="S2S")
+        self.assertEqual(
+            (moved.name, moved.department_id, moved.archived_at), ("Новое", "9857", None)
+        )
+        self.assertTrue(Staff.objects.filter(pin="S3S").exists())
+
+        again = self._post(body)
+        self.assertEqual(again.data["departments"], {"created": 0, "updated": 0})
+        self.assertEqual(again.data["people"], {"created": 0, "updated": 0, "unarchived": 0})

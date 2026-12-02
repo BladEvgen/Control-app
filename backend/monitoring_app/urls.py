@@ -8,6 +8,7 @@ from monitoring_app.department_navigation_api import department_navigation
 from monitoring_app.import_api import data_import, import_status
 from monitoring_app.password_reset_api import password_reset_confirm, password_reset_request
 from monitoring_app.schedule_presence_api import SchedulePresenceView
+from monitoring_app.staff_sync_api import StaffSyncView
 from monitoring_app.swagger import urlpatterns as doc_urls
 from monitoring_app.swagger_views import swagger_session_login, swagger_session_logout
 
@@ -18,6 +19,7 @@ urlpatterns = [
         SchedulePresenceView.as_view(),
         name="schedule-presence",
     ),
+    path("api/staff/sync/", StaffSyncView.as_view(), name="staff-sync"),
     path("", RedirectView.as_view(url="/app/")),
     re_path(
         r"^(?P<asset_dir>mediapipe|mediapipe-models)/(?P<asset_path>.+)$",
