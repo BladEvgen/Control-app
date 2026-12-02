@@ -4624,6 +4624,11 @@ def child_department_detail(request, child_department_id):
             .select_related("department")
             .prefetch_related("positions")
         )
+        if not staff_in_department and not (
+            direct_only
+            and models.Staff.objects.filter(department_id__in=child_department.subtree_ids()).exists()
+        ):
+            return None
 
         staff_data = {}
         for staff_member in staff_in_department:

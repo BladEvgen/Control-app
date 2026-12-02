@@ -20,12 +20,21 @@ class DepartmentNavigationTests(unittest.TestCase):
         self.assertFalse(by_id["3"]["has_children"])
         self.assertEqual(by_id["3"]["ancestor_ids"], ["1", "2"])
 
-    def test_empty_structure_and_departments_without_people_are_retained(self):
+    def test_departments_without_people_are_hidden(self):
         self.assertEqual(department_navigation.build_navigation([], {}), [])
         result = department_navigation.build_navigation(
-            [{"id": "5", "parent_id": None, "name": "Пустой отдел"}], {}
+            [
+                {"id": "1", "parent_id": None, "name": "Университет"},
+                {"id": "2", "parent_id": "1", "name": "Студенты"},
+                {"id": "3", "parent_id": "2", "name": "Пустая группа"},
+                {"id": "4", "parent_id": "1", "name": "Пустой отдел"},
+                {"id": "5", "parent_id": "1", "name": "Отдел"},
+            ],
+            {"5": 3},
         )
-        self.assertEqual(result[0]["total_staff_count"], 0)
+        by_id = {item["id"]: item for item in result}
+        self.assertEqual(set(by_id), {"1", "5"})
+        self.assertTrue(by_id["1"]["has_children"])
 
     def test_cycle_and_missing_parent_terminate(self):
         result = department_navigation.build_navigation(
@@ -34,7 +43,7 @@ class DepartmentNavigationTests(unittest.TestCase):
                 {"id": "2", "parent_id": "1", "name": "B"},
                 {"id": "3", "parent_id": "99", "name": "C"},
             ],
-            {"1": 4},
+            {"1": 4, "3": 1},
         )
         self.assertEqual(len(result), 3)
         self.assertTrue(all(item["id"] not in item["ancestor_ids"] for item in result))

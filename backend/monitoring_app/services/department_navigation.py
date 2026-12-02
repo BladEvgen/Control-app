@@ -42,9 +42,8 @@ def _root_chain(
 def build_navigation(
     rows: Sequence[DepartmentRow], staff_counts: Mapping[str, int]
 ) -> list[NavigationItem]:
-    """Full metadata-only tree, including empty parents; tolerate broken ancestry."""
+    """Metadata-only tree of departments with people in their subtree; tolerate broken ancestry."""
     by_id = {row["id"]: row for row in rows}
-    parents = {row["parent_id"] for row in rows}
     memo: dict[str, list[str]] = {}
     chains: dict[str, list[str]] = {}
     totals = {row["id"]: 0 for row in rows}
@@ -53,6 +52,8 @@ def build_navigation(
         count = staff_counts.get(row["id"], 0)
         for ancestor in chain:
             totals[ancestor] += count
+    rows = [row for row in rows if totals[row["id"]] > 0]
+    parents = {row["parent_id"] for row in rows}
 
     result: list[NavigationItem] = []
     for row in rows:
