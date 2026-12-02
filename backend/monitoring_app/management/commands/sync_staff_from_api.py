@@ -11,14 +11,14 @@ logger = logging.getLogger(__name__)
 class Command(BaseCommand):
     help = (
         "Синхронизирует Staff с API СКУД: по pin из БД запрашивает get/{pin}, "
-        "удаляет тех, по кого API вернул code=-22 (Сотрудник не существует)."
+        "отправляет в архив тех, по кому API вернул code=-22 (Сотрудник не существует)."
     )
 
     def add_arguments(self, parser):
         parser.add_argument(
             "--dry-run",
             action="store_true",
-            help="Показать, кого удалят, без изменений в БД.",
+            help="Показать, кого отправят в архив, без изменений в БД.",
         )
 
     def handle(self, *args, **options):
@@ -34,15 +34,15 @@ class Command(BaseCommand):
             self.stdout.write(self.style.WARNING("Прервано (Ctrl+C)."))
             raise SystemExit(130)
 
-        deleted = result.get("deleted", 0)
+        archived = result.get("archived", 0)
         for err in result.get("errors", []):
             self.stdout.write(self.style.ERROR(f"Ошибка: {err}"))
         if dry_run:
             self.stdout.write(
-                self.style.WARNING(f"Dry-run: удалить {deleted} сотрудников (БД не менялась).")
+                self.style.WARNING(f"Dry-run: в архив {archived} сотрудников (БД не менялась).")
             )
         else:
-            self.stdout.write(self.style.SUCCESS(f"Удалено сотрудников: {deleted}."))
+            self.stdout.write(self.style.SUCCESS(f"В архив отправлено сотрудников: {archived}."))
         self.stdout.write("Готово.")
 
     def _run_sync(self, dry_run: bool) -> Dict[str, Any]:

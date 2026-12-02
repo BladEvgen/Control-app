@@ -7,6 +7,7 @@ from typing import Any, Dict, List, Literal, Optional, Set, Tuple, cast
 
 from django.conf import settings
 from django.db import transaction
+from django.utils import timezone
 
 from monitoring_app import models
 from monitoring_app.services.staff_csv_import import derive_position_name
@@ -267,19 +268,21 @@ def _bulk_create_staff(
 
 def sync_staff_from_external(dry_run: bool = False) -> Dict[str, Any]:
     """
-    Синхронизирует Staff с API СКУД: загрузка по pin из БД (get/{pin}), удаление при code=-22.
+    Синхронизирует Staff с API СКУД: загрузка по pin из БД (get/{pin}), архив при code=-22.
 
-    Берёт все pin из БД, запрашивает GET /api/person/get/{pin}. Удаляет из БД только тех,
-    по кого API вернул 200 с code=-22 («Сотрудник не существует»). HTTP 404 и ошибки не удаляем.
+    Берёт pin неархивных сотрудников, запрашивает GET /api/person/get/{pin}. Тех, по кому API
+    вернул 200 с code=-22 («Сотрудник не существует»), отправляет в архив (``archived_at``):
+    строки и посещаемость не удаляются. HTTP 404 и ошибки не трогаем.
 
     Args:
         dry_run: Если True, только подсчёт и примеры без изменений в БД.
 
     Returns:
-        Словарь: deleted, created, errors, skipped_excluded, external_count, our_count,
-        to_delete_examples, to_add_examples.
+        Словарь: archived, deleted (всегда 0), created, errors, skipped_excluded,
+        external_count, our_count, to_delete_examples, to_add_examples.
     """
     result: Dict[str, Any] = {
+        "archived": 0,
         "deleted": 0,
         "created": 0,
         "errors": [],
@@ -349,15 +352,12 @@ def sync_staff_from_external(dry_run: bool = False) -> Dict[str, Any]:
         )
         with _atomic:
             if to_delete_pins:
-                deleted_count, deleted_by_model = models.Staff.objects.filter(
+                result["archived"] = models.Staff.objects.filter(
                     pin__in=to_delete_pins
-                ).delete()
-                result["deleted"] = deleted_count
+                ).update(archived_at=timezone.now())
                 logger.info(
-                    "Staff sync: deleted %s staff (not in external API), "
-                    "всего записей удалено (с каскадом): %s",
-                    len(to_delete_pins),
-                    sum(deleted_by_model.values()),
+                    "Staff sync: archived %s staff (not in external API)",
+                    result["archived"],
                 )
             if to_add_pins:
                 _bulk_create_staff(
@@ -366,7 +366,7 @@ def sync_staff_from_external(dry_run: bool = False) -> Dict[str, Any]:
                     result=result,
                 )
     else:
-        result["deleted"] = len(to_delete_pins)
+        result["archived"] = len(to_delete_pins)
         result["created"] = len(to_add_pins)
 
     return result

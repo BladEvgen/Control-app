@@ -4100,3 +4100,19 @@ class StaffSyncBulkCreateTest(TestCase):
         self.assertEqual(list(student.positions.values_list("name", flat=True)), ["Студент"])
         tutor = Staff.objects.get(pin="T2T")
         self.assertEqual(list(tutor.positions.values_list("name", flat=True)), ["Сотрудник"])
+
+
+class StaffSyncArchiveTest(TestCase):
+    def test_missing_in_skud_is_archived_and_attendance_kept(self):
+        from monitoring_app import staff_sync
+        from monitoring_app.models import StaffAttendance
+
+        gone = Staff.objects.create(pin="T9T", name="Анна", surname="Ли")
+        StaffAttendance.objects.create(staff=gone, date_at=date(2026, 11, 2))
+        with patch.object(staff_sync, "fetch_persons_by_pins", return_value=([], ["T9T"], None)):
+            result = staff_sync.sync_staff_from_external()
+
+        self.assertEqual((result["archived"], result["deleted"]), (1, 0))
+        self.assertFalse(Staff.objects.filter(pin="T9T").exists())
+        kept = Staff.all_objects.get(pin="T9T", archived_at__isnull=False)
+        self.assertEqual(StaffAttendance.objects.filter(staff=kept).count(), 1)
