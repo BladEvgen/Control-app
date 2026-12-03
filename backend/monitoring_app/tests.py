@@ -23,6 +23,7 @@ from django.utils import timezone
 from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
+from rest_framework_simplejwt.tokens import AccessToken
 
 from monitoring_app import ml
 from monitoring_app import signals as lesson_signals
@@ -1746,6 +1747,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
             latitude=latitude,
             longitude=longitude,
             date_at=date_value,
+            staff_image_path=f"/photos/{staff.pin}_{date_value}_{hour}.jpg",
         )
 
     def _users_index(self, response) -> dict[str, dict[str, Any]]:
@@ -1757,451 +1759,294 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
             for date_value, item in response.data["datesByDate"].items()
         }
 
-    def test_scattered_day_below_share_threshold_does_not_flag_by_default(self):
-        department = self._create_department("9054", "GM22 403 Б а б")
-        ClassLocation.objects.create(
-            name="Known Campus",
-            address="Known Address",
-            latitude=43.23235,
-            longitude=76.9130,
-            acceptance_radius_m=200,
-        )
-        coordinates = [
-            (43.2322502, 76.9129868),
-            (43.2322513, 76.9129868),
-            (43.2322540, 76.9129868),
-            (43.2322502, 76.9129868),
-            (43.2324219, 76.9130936),
-            (43.2324219, 76.9130936),
-            (43.2323952, 76.9129944),
-            (43.2327140, 76.8561556),
-            (43.2327385, 76.8561020),
-        ]
-        target_date = datetime(2026, 3, 27).date()
-        for index, (lat, lon) in enumerate(coordinates, start=1):
-            staff = self._create_staff(str(25800 + index), department)
-            self._create_lesson(
-                staff,
-                target_date,
-                latitude=lat,
-                longitude=lon,
-                hour=9,
-            )
-            self._create_lesson(
-                staff,
-                target_date,
-                latitude=lat,
-                longitude=lon,
-                hour=11,
-            )
-
+    def _get(self, department, date_from="2026-03-16", date_to="2026-03-31"):
         response = self.client.get(
             self.url,
-            {
-                "child_department_id": department.id,
-                "date_from": "2026-03-27",
-                "date_to": "2026-03-27",
-            },
+            {"child_department_id": department.id, "date_from": date_from, "date_to": date_to},
         )
-
         self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["summary"]["staffAnalyzed"], 9)
-        self.assertEqual(response.data["summary"]["staffFlagged"], 0)
-        self.assertEqual(response.data["summary"]["datesFlagged"], 0)
-        self.assertEqual(response.data["datesByDate"], {})
+        return response
+
+    def test_group_sitting_together_is_not_flagged(self):
+        department = self._create_department("D-CLASSROOM")
+        for index in range(6):
+            staff = self._create_staff(str(6100 + index), department)
+            for day in (16, 17, 18, 19):
+                self._create_lesson(
+                    staff,
+                    date(2026, 3, day),
+                    latitude=43.2400000 + index * 0.00002 + day * 0.0000013,
+                    longitude=76.9100000 + index * 0.00002 + day * 0.0000017,
+                    hour=9,
+                )
+
+        response = self._get(department)
+
+        self.assertEqual(response.data["summary"]["staffAnalyzed"], 6)
         self.assertEqual(response.data["usersByPin"], {})
 
-    def test_shared_point_known_location_flags_by_default(self):
-        department = self._create_department("9054", "GM22 403 Б а б")
-        ClassLocation.objects.create(
-            name="Known Campus",
-            address="Known Address",
-            latitude=43.23235,
-            longitude=76.9130,
-            acceptance_radius_m=200,
-        )
-        coordinates_by_day = {
-            datetime(2026, 3, 26).date(): [
-                (43.2322502, 76.9129868),
-                (43.2322513, 76.9129868),
-                (43.2322540, 76.9129868),
-                (43.2322502, 76.9129868),
-                (43.2322520, 76.9129868),
-                (43.2322559, 76.9129868),
-                (43.2324219, 76.9130936),
-                (43.2324219, 76.9130936),
-                (43.2323952, 76.9129944),
-                (43.2325058, 76.9131012),
-            ],
-            datetime(2026, 3, 27).date(): [
-                (43.2322502, 76.9129868),
-                (43.2322388, 76.9129868),
-                (43.2322292, 76.9129829),
-                (43.2323200, 76.9127800),
-                (43.2324219, 76.9130936),
-                (43.2324219, 76.9130936),
-                (43.2324200, 76.9130900),
-                (43.2324240, 76.9130920),
-                (43.2324250, 76.9130450),
-                (43.2324280, 76.9129510),
-            ],
-        }
-        staff_members = [self._create_staff(str(25900 + index), department) for index in range(10)]
-        for target_date, coords in coordinates_by_day.items():
-            for staff, (lat, lon) in zip(staff_members, coords):
-                self._create_lesson(
-                    staff,
-                    target_date,
-                    latitude=lat,
-                    longitude=lon,
-                    hour=9,
-                )
-
-        response = self.client.get(
-            self.url,
-            {
-                "child_department_id": department.id,
-                "date_from": "2026-03-26",
-                "date_to": "2026-03-27",
-            },
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["summary"]["staffAnalyzed"], 10)
-        self.assertEqual(response.data["summary"]["staffFlagged"], 10)
-        self.assertEqual(response.data["summary"]["datesFlagged"], 2)
-        self.assertIn("shared_point", response.data["reasonLegend"])
-        self.assertNotIn("group_exact", response.data["reasonLegend"])
-        self.assertNotIn("group_near", response.data["reasonLegend"])
-        self.assertEqual(
-            response.data["reasonLegend"]["multi_day_pattern"],
-            "Такой же паттерн повторялся в несколько разных дней.",
-        )
-        dates_index = self._dates_index(response)
-        self.assertEqual(sorted(dates_index.keys()), ["2026-03-26", "2026-03-27"])
-        self.assertEqual(len(dates_index["2026-03-26"]), 6)
-        self.assertEqual(len(dates_index["2026-03-27"]), 6)
-        users_index = self._users_index(response)
-        self.assertEqual(len(users_index), 10)
-        for item in users_index.values():
-            self.assertIn(item["highestSeverity"], {"high", "critical"})
-            self.assertGreaterEqual(len(item["datesByDate"]), 1)
-            for day_item in item["datesByDate"].values():
-                self.assertIn(day_item["severity"], {"high", "critical"})
-                self.assertEqual(day_item["reason"][0], "shared_point")
-
-    def test_group_exact_outside_known_location_returns_high_results(self):
-        department = self._create_department("D-GROUP-EXACT")
-        ClassLocation.objects.create(
-            name="Far Campus",
-            address="Far Address",
-            latitude=43.2000,
-            longitude=76.8000,
-            acceptance_radius_m=120,
-        )
-        target_date = datetime(2026, 3, 27).date()
-        selected_staff = [
-            self._create_staff("1001", department),
-            self._create_staff("1002", department),
-            self._create_staff("1003", department),
-        ]
-        for staff in selected_staff:
+    def test_jitter_without_identical_point_is_not_flagged(self):
+        department = self._create_department("D-JITTER")
+        staff = self._create_staff("6201", department)
+        for index in range(10):
             self._create_lesson(
                 staff,
-                target_date,
-                latitude=43.2500001,
-                longitude=76.9300001,
-                hour=10,
-            )
-
-        response = self.client.get(
-            self.url,
-            {
-                "staff_pins": "1001,S1002S,1003",
-                "date_from": "2026-03-27",
-                "date_to": "2026-03-27",
-            },
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["summary"]["staffAnalyzed"], 3)
-        self.assertEqual(response.data["summary"]["staffFlagged"], 3)
-        self.assertEqual(response.data["summary"]["datesFlagged"], 1)
-        returned_pins = list(response.data["usersByPin"].keys())
-        self.assertEqual(returned_pins, ["1001", "1002", "1003"])
-        for item in response.data["usersByPin"].values():
-            self.assertEqual(item["highestSeverity"], "high")
-            self.assertEqual(
-                item["datesByDate"],
-                {
-                    "2026-03-27": {
-                        "severity": "high",
-                        "groupDays": 1,
-                        "lat": 43.2500001,
-                        "lon": 76.9300001,
-                        "locationName": "Far Campus",
-                        "reason": ["shared_point"],
-                    }
-                },
-            )
-
-    def test_group_exact_multi_day_outside_known_location_returns_critical(self):
-        department = self._create_department("D-GROUP-CRITICAL")
-        ClassLocation.objects.create(
-            name="Far Campus",
-            address="Far Address",
-            latitude=43.2000,
-            longitude=76.8000,
-            acceptance_radius_m=120,
-        )
-        staff_members = [
-            self._create_staff("2001", department),
-            self._create_staff("2002", department),
-            self._create_staff("2003", department),
-        ]
-        for target_date in (
-            datetime(2026, 3, 26).date(),
-            datetime(2026, 3, 27).date(),
-        ):
-            for staff in staff_members:
-                self._create_lesson(
-                    staff,
-                    target_date,
-                    latitude=43.2600001,
-                    longitude=76.9400001,
-                    hour=9,
-                )
-
-        response = self.client.get(
-            self.url,
-            {
-                "child_department_id": department.id,
-                "date_from": "2026-03-26",
-                "date_to": "2026-03-27",
-            },
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.data["summary"]["staffFlagged"], 3)
-        for item in response.data["usersByPin"].values():
-            self.assertEqual(item["highestSeverity"], "critical")
-            self.assertEqual(
-                list(item["datesByDate"].keys()),
-                ["2026-03-26", "2026-03-27"],
-            )
-            for day_item in item["datesByDate"].values():
-                self.assertEqual(day_item["severity"], "critical")
-                self.assertEqual(day_item["groupDays"], 2)
-                self.assertEqual(
-                    day_item["reason"],
-                    ["shared_point", "multi_day_pattern"],
-                )
-
-    def test_person_repeat_requires_include_medium(self):
-        department = self._create_department("D-PERSON-REPEAT")
-        ClassLocation.objects.create(
-            name="Far Campus",
-            address="Far Address",
-            latitude=43.2000,
-            longitude=76.8000,
-            acceptance_radius_m=120,
-        )
-        staff = self._create_staff("3001", department)
-        for index in range(7):
-            target_date = datetime(2026, 3, 20 + index).date()
-            self._create_lesson(
-                staff,
-                target_date,
+                date(2026, 3, 16 + index),
                 latitude=43.2700000 + index * 0.0000010,
                 longitude=76.9500000 + index * 0.0000010,
                 hour=8,
             )
 
-        response_default = self.client.get(
-            self.url,
-            {
-                "child_department_id": department.id,
-                "date_from": "2026-03-20",
-                "date_to": "2026-03-26",
-            },
-        )
-        self.assertEqual(response_default.status_code, status.HTTP_200_OK)
-        self.assertEqual(response_default.data["summary"]["staffFlagged"], 0)
-        self.assertEqual(response_default.data["usersByPin"], {})
+        self.assertEqual(self._get(department).data["usersByPin"], {})
 
-        response_medium = self.client.get(
-            self.url,
-            {
-                "child_department_id": department.id,
-                "date_from": "2026-03-20",
-                "date_to": "2026-03-26",
-                "include_medium": "1",
-            },
-        )
-        self.assertEqual(response_medium.status_code, status.HTTP_200_OK)
-        self.assertEqual(response_medium.data["summary"]["staffFlagged"], 1)
-        result = response_medium.data["usersByPin"]["3001"]
-        self.assertEqual(result["highestSeverity"], "medium")
-        self.assertEqual(result["activeDays"], 7)
-        self.assertEqual(result["repeatDays"], 7)
-        self.assertEqual(result["repeatPct"], 100.0)
-        self.assertEqual(
-            result["datesByDate"],
-            {
-                "2026-03-20": {
-                    "severity": "medium",
-                    "groupDays": 0,
-                    "lat": 43.270003,
-                    "lon": 76.950003,
-                    "locationName": "Far Campus",
-                    "reason": ["person_repeat", "multi_day_pattern"],
-                },
-                "2026-03-21": {
-                    "severity": "medium",
-                    "groupDays": 0,
-                    "lat": 43.270003,
-                    "lon": 76.950003,
-                    "locationName": "Far Campus",
-                    "reason": ["person_repeat", "multi_day_pattern"],
-                },
-                "2026-03-22": {
-                    "severity": "medium",
-                    "groupDays": 0,
-                    "lat": 43.270003,
-                    "lon": 76.950003,
-                    "locationName": "Far Campus",
-                    "reason": ["person_repeat", "multi_day_pattern"],
-                },
-                "2026-03-23": {
-                    "severity": "medium",
-                    "groupDays": 0,
-                    "lat": 43.270003,
-                    "lon": 76.950003,
-                    "locationName": "Far Campus",
-                    "reason": ["person_repeat", "multi_day_pattern"],
-                },
-                "2026-03-24": {
-                    "severity": "medium",
-                    "groupDays": 0,
-                    "lat": 43.270003,
-                    "lon": 76.950003,
-                    "locationName": "Far Campus",
-                    "reason": ["person_repeat", "multi_day_pattern"],
-                },
-                "2026-03-25": {
-                    "severity": "medium",
-                    "groupDays": 0,
-                    "lat": 43.270003,
-                    "lon": 76.950003,
-                    "locationName": "Far Campus",
-                    "reason": ["person_repeat", "multi_day_pattern"],
-                },
-                "2026-03-26": {
-                    "severity": "medium",
-                    "groupDays": 0,
-                    "lat": 43.270003,
-                    "lon": 76.950003,
-                    "locationName": "Far Campus",
-                    "reason": ["person_repeat", "multi_day_pattern"],
-                },
-            },
-        )
-
-    def test_lesson_attendance_save_busts_epoch_cached_response(self):
-        department = self._create_department("D-EPOCH-LESSON")
+    def test_exact_point_on_three_days_returns_evidence(self):
+        department = self._create_department("D-EXACT-REPEAT")
+        other_department = self._create_department("D-OTHER")
         ClassLocation.objects.create(
-            name="Far Campus",
-            address="Far Address",
-            latitude=43.2000,
-            longitude=76.8000,
-            acceptance_radius_m=120,
+            name="Clinic",
+            address="Clinic street 1",
+            latitude=43.2712000,
+            longitude=76.9512000,
+            acceptance_radius_m=100,
         )
-        staff = self._create_staff("4001", department)
-        for index in range(6):
-            target_date = datetime(2026, 3, 20 + index).date()
-            self._create_lesson(
-                staff,
-                target_date,
-                latitude=43.2800000 + index * 0.0000010,
-                longitude=76.9600000 + index * 0.0000010,
-                hour=8,
+        repeater = self._create_staff("3101", department)
+        twice = self._create_staff("3102", department)
+        accomplice = self._create_staff("3103", other_department)
+        lessons = {
+            day: self._create_lesson(
+                repeater, date(2026, 3, day), latitude=43.2712345, longitude=76.9512345, hour=8
             )
-
-        params = {
-            "child_department_id": department.id,
-            "date_from": "2026-03-20",
-            "date_to": "2026-03-26",
-            "include_medium": "1",
+            for day in (20, 23, 25)
         }
-        initial_response = self.client.get(self.url, params)
-        self.assertEqual(initial_response.status_code, status.HTTP_200_OK)
-        self.assertEqual(initial_response.data["usersByPin"], {})
+        other_point = self._create_lesson(
+            repeater, date(2026, 3, 23), latitude=43.2712399, longitude=76.9512399, hour=11
+        )
+        self._create_lesson(
+            repeater, date(2026, 3, 24), latitude=43.2712401, longitude=76.9512401, hour=8
+        )
+        for day in (20, 23):
+            self._create_lesson(
+                twice, date(2026, 3, day), latitude=43.2812345, longitude=76.9612345, hour=8
+            )
+        self._create_lesson(
+            twice, date(2026, 3, 25), latitude=43.2812346, longitude=76.9612345, hour=8
+        )
+        self._create_lesson(
+            accomplice, date(2026, 3, 21), latitude=43.2712345, longitude=76.9512345, hour=8
+        )
+
+        response = self._get(department)
+
+        users = response.data["usersByPin"]
+        self.assertEqual(set(users), {"3101"})
+        user = users["3101"]
+        self.assertEqual(user["highestSeverity"], "high")
+        self.assertEqual((user["activeDays"], user["repeatDays"], user["repeatPct"]), (4, 3, 75.0))
+        self.assertEqual(len(user["evidence"]), 1)
+        evidence = user["evidence"][0]
+        self.assertEqual((evidence["lat"], evidence["lon"]), (43.2712345, 76.9512345))
+        self.assertEqual(evidence["dates"], ["2026-03-20", "2026-03-23", "2026-03-25"])
+        self.assertEqual(evidence["locationName"], "Clinic")
+        self.assertEqual(evidence["locationRadiusM"], 100)
+        self.assertTrue(evidence["insideKnownLocation"])
+        self.assertLess(evidence["distanceM"], 10)
+        self.assertEqual(
+            evidence["sharedWith"],
+            [{"pin": "3103", "fio": "Surname3103 Name3103", "days": 1}],
+        )
+        self.assertEqual(sorted(user["datesByDate"]), ["2026-03-20", "2026-03-23", "2026-03-25"])
+        day = user["datesByDate"]["2026-03-23"]
+        self.assertEqual(day["reason"], ["exact_repeat"])
+        self.assertEqual(
+            [(mark["id"], mark["repeated"]) for mark in day["marks"]],
+            [(lessons[23].id, True), (other_point.id, False)],
+        )
+        self.assertIn("exact_repeat", response.data["reasonLegend"])
+        self.assertEqual(set(response.data["datesByDate"]["2026-03-23"]["usersByPin"]), {"3101"})
+
+    def test_exact_point_on_most_days_is_critical(self):
+        department = self._create_department("D-CRITICAL")
+        staff = self._create_staff("3401", department)
+        for day in (16, 17, 18, 19, 20):
+            self._create_lesson(
+                staff, date(2026, 3, day), latitude=43.2439606, longitude=76.918002, hour=8
+            )
+        self._create_lesson(
+            staff, date(2026, 3, 23), latitude=43.2439999, longitude=76.918111, hour=8
+        )
+
+        user = self._get(department).data["usersByPin"]["3401"]
+
+        self.assertEqual(user["highestSeverity"], "critical")
+        self.assertEqual((user["repeatDays"], user["activeDays"]), (5, 6))
+
+    def test_days_with_suspicious_photo_stay_in_evidence(self):
+        department = self._create_department("D-SUSPICIOUS-PHOTO")
+        staff = self._create_staff("3501", department)
+        lessons = [
+            self._create_lesson(staff, date(2026, 3, day), latitude=43.25, longitude=76.93, hour=8)
+            for day in (16, 17, 18)
+        ]
+        LessonAttendance.objects.filter(pk=lessons[0].pk).update(
+            photo_spoof_status=LessonAttendance.PHOTO_SPOOF_STATUS_SUSPICIOUS,
+            photo_manual_verdict=LessonAttendance.PHOTO_MANUAL_VERDICT_SUSPICIOUS,
+        )
+
+        user = self._get(department).data["usersByPin"]["3501"]
+
+        self.assertEqual(user["repeatDays"], 3)
+
+    def test_rows_without_photo_are_not_gps_evidence(self):
+        department = self._create_department("D-NO-PHOTO")
+        staff = self._create_staff("3201", department)
+        for day in (20, 23, 25):
+            lesson = self._create_lesson(
+                staff, date(2026, 3, day), latitude=43.2712345, longitude=76.9512345, hour=8
+            )
+            LessonAttendance.objects.filter(pk=lesson.pk).update(staff_image_path="")
+
+        self.assertEqual(self._get(department).data["usersByPin"], {})
+
+    def test_lesson_save_busts_cached_response(self):
+        department = self._create_department("D-EPOCH-LESSON")
+        staff = self._create_staff("4001", department)
+        for day in (16, 17):
+            self._create_lesson(staff, date(2026, 3, day), latitude=43.28, longitude=76.96, hour=8)
+        self.assertEqual(self._get(department).data["usersByPin"], {})
 
         with self.captureOnCommitCallbacks(execute=True):
-            self._create_lesson(
-                staff,
-                datetime(2026, 3, 26).date(),
-                latitude=43.2800060,
-                longitude=76.9600060,
-                hour=10,
-            )
+            self._create_lesson(staff, date(2026, 3, 18), latitude=43.28, longitude=76.96, hour=8)
 
-        refreshed_response = self.client.get(self.url, params)
-        self.assertEqual(refreshed_response.status_code, status.HTTP_200_OK)
-        self.assertEqual(refreshed_response.data["summary"]["staffFlagged"], 1)
+        self.assertEqual(self._get(department).data["summary"]["staffFlagged"], 1)
 
-    def test_class_location_change_busts_epoch_cached_response(self):
+    def test_class_location_change_busts_cached_response(self):
         department = self._create_department("D-EPOCH-LOCATION")
         ClassLocation.objects.create(
-            name="Far Campus",
-            address="Far Address",
-            latitude=43.2000,
-            longitude=76.8000,
-            acceptance_radius_m=120,
+            name="Far Campus", address="Far", latitude=43.2, longitude=76.8, acceptance_radius_m=120
         )
         staff = self._create_staff("5001", department)
-        suspicious_lat = 43.2900000
-        suspicious_lon = 76.9700000
-        for index in range(7):
-            target_date = datetime(2026, 3, 20 + index).date()
-            self._create_lesson(
-                staff,
-                target_date,
-                latitude=suspicious_lat + index * 0.0000010,
-                longitude=suspicious_lon + index * 0.0000010,
-                hour=8,
-            )
-
-        params = {
-            "child_department_id": department.id,
-            "date_from": "2026-03-20",
-            "date_to": "2026-03-26",
-            "include_medium": "1",
-        }
-        initial_response = self.client.get(self.url, params)
-        self.assertEqual(initial_response.status_code, status.HTTP_200_OK)
-        self.assertEqual(initial_response.data["summary"]["staffFlagged"], 1)
+        for day in (16, 17, 18):
+            self._create_lesson(staff, date(2026, 3, day), latitude=43.29, longitude=76.97, hour=8)
+        first = self._get(department).data["usersByPin"]["5001"]
+        self.assertFalse(first["evidence"][0]["insideKnownLocation"])
 
         ClassLocation.objects.create(
             name="Now Known",
-            address="Now Known Address",
-            latitude=suspicious_lat,
-            longitude=suspicious_lon,
+            address="Near",
+            latitude=43.29,
+            longitude=76.97,
             acceptance_radius_m=200,
         )
 
-        refreshed_response = self.client.get(self.url, params)
-        self.assertEqual(refreshed_response.status_code, status.HTTP_200_OK)
-        self.assertEqual(refreshed_response.data["summary"]["staffFlagged"], 1)
-        refreshed_result = refreshed_response.data["usersByPin"]["5001"]
-        self.assertEqual(
-            refreshed_result["datesByDate"]["2026-03-20"]["locationName"],
-            "Now Known",
+        refreshed = self._get(department).data["usersByPin"]["5001"]
+        self.assertEqual(refreshed["evidence"][0]["locationName"], "Now Known")
+        self.assertEqual(refreshed["datesByDate"]["2026-03-16"]["locationName"], "Now Known")
+
+
+class AttendanceMediaAccessTest(APITestCase):
+    def setUp(self):
+        super().setUp()
+        self.user = User.objects.create_user(username="media-user", password="12345")
+        self.api_key = APIKey.objects.create(key_name="Media key", created_by=self.user)
+        self.root = tempfile.TemporaryDirectory()
+        self.addCleanup(self.root.cleanup)
+        photo_dir = Path(self.root.name) / "S1S" / "2026-03-20"
+        photo_dir.mkdir(parents=True)
+        self.photo = photo_dir / "S1S_1.jpg"
+        self.photo.write_bytes(b"jpeg-bytes")
+        department = ChildDepartment.objects.create(id="D-MEDIA", name="Media")
+        staff = Staff.objects.create(pin="S1S", name="N", surname="S", department=department)
+        first_in = timezone.make_aware(datetime(2026, 3, 20, 8, 0))
+        self.lesson = LessonAttendance.objects.create(
+            staff=staff,
+            subject_name="Math",
+            tutor_id=1,
+            tutor="Tutor",
+            first_in=first_in,
+            last_out=first_in + timedelta(hours=1),
+            latitude=43.27,
+            longitude=76.95,
+            date_at=date(2026, 3, 20),
+            staff_image_path=str(self.photo),
         )
-        self.assertEqual(
-            refreshed_result["datesByDate"]["2026-03-20"]["reason"],
-            ["person_repeat", "multi_day_pattern"],
+        self.media_url = reverse("attendance-media", args=["S1S/2026-03-20/S1S_1.jpg"])
+        self.photo_url = reverse("lesson_attendance_photo", args=[self.lesson.pk])
+        settings_override = self.settings(
+            ATTENDANCE_ROOT=self.root.name, ATTENDANCE_MEDIA_ACCEL_PREFIX=""
         )
+        settings_override.enable()
+        self.addCleanup(settings_override.disable)
+
+    def _body(self, response):
+        content = b"".join(response.streaming_content)
+        response.close()
+        return content
+
+    def test_anonymous_request_is_rejected(self):
+        self.assertIn(self.client.get(self.media_url).status_code, (401, 403))
+        self.assertIn(self.client.get(self.photo_url).status_code, (401, 403))
+
+    def test_api_key_reads_media_and_lesson_photo(self):
+        self.client.credentials(HTTP_X_API_KEY=self.api_key.key)
+
+        media = self.client.get(self.media_url)
+        photo = self.client.get(self.photo_url)
+
+        self.assertEqual(media.status_code, status.HTTP_200_OK)
+        self.assertEqual(media["Content-Type"], "image/jpeg")
+        self.assertEqual(media["Cache-Control"], "private, max-age=300")
+        self.assertEqual(self._body(media), b"jpeg-bytes")
+        self.assertEqual(photo.status_code, status.HTTP_200_OK)
+        self.assertEqual(self._body(photo), b"jpeg-bytes")
+
+    def test_bearer_jwt_reads_media(self):
+        token = AccessToken.for_user(self.user)
+        self.client.credentials(HTTP_AUTHORIZATION=f"Bearer {token}")
+
+        response = self.client.get(self.media_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self._body(response), b"jpeg-bytes")
+
+    def test_access_token_cookie_reads_media_for_img_tags(self):
+        self.client.cookies["access_token"] = str(AccessToken.for_user(self.user))
+
+        response = self.client.get(self.media_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(self._body(response), b"jpeg-bytes")
+
+    def test_broken_cookie_is_rejected(self):
+        self.client.cookies["access_token"] = "not-a-jwt"
+
+        self.assertIn(self.client.get(self.media_url).status_code, (401, 403))
+
+    def test_missing_photo_returns_404(self):
+        self.client.credentials(HTTP_X_API_KEY=self.api_key.key)
+
+        response = self.client.get(reverse("attendance-media", args=["S1S/missing.jpg"]))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_path_outside_root_is_not_served(self):
+        self.client.credentials(HTTP_X_API_KEY=self.api_key.key)
+
+        response = self.client.get(reverse("attendance-media", args=["../outside.jpg"]))
+
+        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
+
+    def test_accel_prefix_hands_file_to_nginx(self):
+        self.client.credentials(HTTP_X_API_KEY=self.api_key.key)
+
+        with self.settings(ATTENDANCE_MEDIA_ACCEL_PREFIX="/_protected_attendance_media/"):
+            response = self.client.get(self.media_url)
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        self.assertEqual(
+            response["X-Accel-Redirect"],
+            "/_protected_attendance_media/S1S/2026-03-20/S1S_1.jpg",
+        )
+        self.assertEqual(response.content, b"")
 
 
 @override_settings(
@@ -3735,34 +3580,6 @@ class LessonAttendanceMediaAccessTest(SimpleTestCase):
             "/attendance_media/t3587t/2026-04-01/sample.jpg",
         )
 
-    def test_attendance_media_endpoint_serves_existing_photo(self):
-        file_path = self.attendance_root / "t3587t/2026-04-01/sample.jpg"
-        file_path.parent.mkdir(parents=True, exist_ok=True)
-        expected_content = b"\xff\xd8\xff\xd9"
-        file_path.write_bytes(expected_content)
-
-        response = self.client.get(
-            reverse(
-                "attendance-media",
-                kwargs={"path": "t3587t/2026-04-01/sample.jpg"},
-            )
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_200_OK)
-        self.assertEqual(response.get("Content-Type"), "image/jpeg")
-        self.assertEqual(response.get("Cache-Control"), "private, max-age=300")
-        self.assertEqual(b"".join(cast(Any, response).streaming_content), expected_content)
-
-    def test_attendance_media_endpoint_returns_404_for_missing_photo(self):
-        response = self.client.get(
-            reverse(
-                "attendance-media",
-                kwargs={"path": "t3587t/2026-04-01/missing.jpg"},
-            )
-        )
-
-        self.assertEqual(response.status_code, status.HTTP_404_NOT_FOUND)
-
 
 @override_settings(
     ATTENDANCE_WRITE_HMAC_SECRET="test-attendance-write-secret",
@@ -4185,7 +4002,9 @@ class StaffSyncApiTest(APITestCase):
         ChildDepartment.objects.create(id="9857", name="Группа", parent_id="31")
         ChildDepartment.objects.create(id="10030", name="охрана")
         ChildDepartment.objects.create(id="10004", name="библиотека")
-        builder = Staff.objects.create(pin="B1", name="Строитель", surname="Х", department_id="10030")
+        builder = Staff.objects.create(
+            pin="B1", name="Строитель", surname="Х", department_id="10030"
+        )
         archived = Staff.objects.create(pin="T8T", name="Архив", surname="Х", department_id="10004")
         Staff.all_objects.filter(pk=archived.pk).update(archived_at=timezone.now())
         ChildDepartment.objects.create(id="10002", name="пустой")

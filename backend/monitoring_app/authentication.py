@@ -4,7 +4,8 @@ from typing import Any, cast
 
 from rest_framework.authentication import BaseAuthentication, SessionAuthentication
 from rest_framework.exceptions import AuthenticationFailed
-from rest_framework_simplejwt.exceptions import TokenError
+from rest_framework_simplejwt.authentication import JWTAuthentication
+from rest_framework_simplejwt.exceptions import InvalidToken, TokenError
 
 
 class SessionAuthenticationAllowTokenOrApiKey(SessionAuthentication):
@@ -28,6 +29,20 @@ class SessionAuthenticationAllowTokenOrApiKey(SessionAuthentication):
         if self._has_bearer_or_api_key(request):
             return None
         return super().authenticate(request)
+
+
+class AccessTokenCookieAuthentication(JWTAuthentication):
+    """JWT из cookie ``access_token`` — только для GET картинок, которые грузит ``<img>``."""
+
+    def authenticate(self, request: Any):
+        raw_token = request.COOKIES.get("access_token")
+        if not raw_token:
+            return None
+        try:
+            validated_token = self.get_validated_token(raw_token)
+            return self.get_user(validated_token), validated_token
+        except (InvalidToken, AuthenticationFailed, TokenError):
+            return None
 
 
 class StaffPrincipal:

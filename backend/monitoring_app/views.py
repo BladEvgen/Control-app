@@ -17,6 +17,7 @@ from contextlib import AbstractContextManager
 from io import BytesIO
 from pathlib import Path
 from typing import Any, List, Optional, Tuple, cast
+from urllib.parse import quote
 
 from celery.result import AsyncResult
 from django.conf import settings
@@ -60,6 +61,10 @@ from monitoring_app import (
     permissions,
     serializers,
     utils,
+)
+from monitoring_app.authentication import (
+    AccessTokenCookieAuthentication,
+    SessionAuthenticationAllowTokenOrApiKey,
 )
 from monitoring_app.cache_conf import (
     Cache,
@@ -324,21 +329,19 @@ DEPARTMENT_CONFIRMATION_EPOCH_TTL = DEPARTMENT_CONFIRMATION_CACHE_TTL + 60 * 60
 STAFF_PINS_HEADER_NAME = "X-Staff-Pins"
 LESSON_REPORT_CACHE_VERSION = models.LessonAttendance.REPORT_FILTER_CACHE_VERSION
 SUSPICIOUS_LOCATION_PATTERNS_EPOCH_CACHE_KEY = "suspicious_location_patterns_epoch"
-SUSPICIOUS_LOCATION_PATTERNS_CACHE_VERSION = "v10"
+
+
+SUSPICIOUS_LOCATION_PATTERNS_CACHE_VERSION = "v13"
 SUSPICIOUS_LOCATION_PATTERNS_CACHE_TTL = 60 * 60
-SUSPICIOUS_LOCATION_PERSON_DAY_RADIUS_M = 10
-SUSPICIOUS_LOCATION_PERSON_REPEAT_RADIUS_M = 2
-SUSPICIOUS_LOCATION_GROUP_CLUSTER_RADIUS_M = 10
-SUSPICIOUS_LOCATION_PERSON_REPEAT_MIN_ACTIVE_DAYS = 7
-SUSPICIOUS_LOCATION_PERSON_REPEAT_MIN_PCT = 0.70
+SUSPICIOUS_LOCATION_EXACT_REPEAT_MIN_DAYS = 3
+SUSPICIOUS_LOCATION_CRITICAL_MIN_DAYS = 5
+SUSPICIOUS_LOCATION_CRITICAL_MIN_SHARE = 0.5
+SUSPICIOUS_LOCATION_SHARED_WITH_LIMIT = 20
 SUSPICIOUS_LOCATION_REASON_LEGEND = {
-    "shared_point": (
-        "В эту дату несколько людей переиспользовали одну и ту же микроточку или микрозону."
+    "exact_repeat": (
+        "В разные дни отметка пришла из одной и той же точки: широта и долгота совпадают "
+        "до 7-го знака (около 1 см). Живой GPS так не повторяется — сверьте фото."
     ),
-    "person_repeat": (
-        "Один и тот же человек слишком стабильно повторяет одну и ту же микрозону по дням."
-    ),
-    "multi_day_pattern": "Такой же паттерн повторялся в несколько разных дней.",
 }
 
 _STAFF_PIN_WRAPPED_RE = re.compile(r"^S\d+S$")
@@ -375,12 +378,6 @@ def _parse_staff_pins_csv(raw_value: Optional[str]) -> List[str]:
     if raw_value is None:
         return []
     return _parse_staff_pins_header(raw_value)
-
-
-def _parse_query_bool(raw_value: Optional[str]) -> bool:
-    if raw_value is None:
-        return False
-    return str(raw_value).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def _invalidate_staff_face_caches(staff_pin: str) -> None:
@@ -636,55 +633,6 @@ def _sort_datetime_value(value: Any) -> datetime.datetime:
     return datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
 
 
-def _cluster_geo_items(
-    items: list[dict[str, Any]],
-    radius_m: int,
-    *,
-    lat_key: str = "lat",
-    lon_key: str = "lon",
-    sort_time_key: str = "sort_time",
-    sort_id_key: str = "sort_id",
-) -> list[dict[str, Any]]:
-    if not items:
-        return []
-
-    groups = utils.cluster_geo_items(
-        items,
-        radius_m=radius_m,
-        lat_key=lat_key,
-        lon_key=lon_key,
-    )
-
-    clusters: list[dict[str, Any]] = []
-    for group in groups:
-        group_items = group["items"]
-        group_items.sort(
-            key=lambda item: (
-                _sort_datetime_value(item.get(sort_time_key)),
-                item.get(sort_id_key, 0),
-            )
-        )
-        clusters.append(
-            {
-                "items": group_items,
-                "count": len(group_items),
-                "center_lat": group["center_lat"],
-                "center_lon": group["center_lon"],
-            }
-        )
-
-    clusters.sort(
-        key=lambda cluster: (
-            -cluster["count"],
-            _sort_datetime_value(cluster["items"][0].get(sort_time_key)),
-            cluster["items"][0].get(sort_id_key, 0),
-            round(cluster["center_lat"], 7),
-            round(cluster["center_lon"], 7),
-        )
-    )
-    return clusters
-
-
 def _get_nearest_class_location_context(
     latitude: float,
     longitude: float,
@@ -720,6 +668,9 @@ def _get_nearest_class_location_context(
         return {
             "location_name": None,
             "location_address": None,
+            "location_lat": None,
+            "location_lon": None,
+            "radius_m": None,
             "distance_m": None,
             "inside_known_location": False,
         }
@@ -728,142 +679,64 @@ def _get_nearest_class_location_context(
     return {
         "location_name": nearest_location.name,
         "location_address": nearest_location.address,
+        "location_lat": nearest_location.latitude,
+        "location_lon": nearest_location.longitude,
+        "radius_m": location_radius,
         "distance_m": round(nearest_distance, 2),
         "inside_known_location": nearest_distance <= location_radius,
     }
 
 
-def _build_day_anchor(records: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    if not records:
-        return None
+def _exact_point_signature(latitude: Any, longitude: Any) -> str:
+    return f"{float(latitude):.7f}|{float(longitude):.7f}"
 
-    cluster_items = [
-        {
-            "lat": float(record["latitude"]),
-            "lon": float(record["longitude"]),
-            "sort_time": record.get("first_in"),
-            "sort_id": int(record["id"]),
-            "record": record,
-            "signature": f"{float(record['latitude']):.7f}|{float(record['longitude']):.7f}",
-        }
-        for record in records
-        if record.get("latitude") is not None and record.get("longitude") is not None
-    ]
-    if not cluster_items:
-        return None
 
-    dominant_cluster = _cluster_geo_items(
-        cluster_items,
-        SUSPICIOUS_LOCATION_PERSON_DAY_RADIUS_M,
-    )[0]
-
-    signature_stats: dict[str, dict[str, Any]] = {}
-    for item in dominant_cluster["items"]:
-        signature = str(item["signature"])
-        stats = signature_stats.setdefault(
-            signature,
-            {
-                "count": 0,
-                "sort_time": item.get("sort_time"),
-                "sort_id": item.get("sort_id", 0),
-            },
+def _shared_exact_point_users(
+    signature: str,
+    *,
+    exclude_staff_id: int,
+    date_from: datetime.date,
+    date_to: datetime.date,
+) -> list[dict[str, Any]]:
+    latitude, longitude = map(float, signature.split("|"))
+    half_step = 0.00000005
+    rows = (
+        models.LessonAttendance.objects.filter(
+            date_at__gte=date_from,
+            date_at__lte=date_to,
+            staff_image_path__gt="",
+            latitude__gte=latitude - half_step,
+            latitude__lte=latitude + half_step,
+            longitude__gte=longitude - half_step,
+            longitude__lte=longitude + half_step,
         )
-        stats["count"] += 1
-        if _sort_datetime_value(item.get("sort_time")) < _sort_datetime_value(
-            stats.get("sort_time")
-        ):
-            stats["sort_time"] = item.get("sort_time")
-            stats["sort_id"] = item.get("sort_id", 0)
-        elif _sort_datetime_value(item.get("sort_time")) == _sort_datetime_value(
-            stats.get("sort_time")
-        ) and item.get("sort_id", 0) < stats.get("sort_id", 0):
-            stats["sort_id"] = item.get("sort_id", 0)
-
-    dominant_signature = sorted(
-        signature_stats.items(),
-        key=lambda item: (
-            -item[1]["count"],
-            _sort_datetime_value(item[1].get("sort_time")),
-            item[1].get("sort_id", 0),
-            item[0],
-        ),
-    )[0][0]
-    exact_latitude, exact_longitude = map(float, dominant_signature.split("|"))
-
-    attendance_ids = sorted({int(item["record"]["id"]) for item in dominant_cluster["items"]})
-    first_in = dominant_cluster["items"][0]["record"].get("first_in")
-    base_record = dominant_cluster["items"][0]["record"]
-    return {
-        "staff_id": int(base_record["staff_id"]),
-        "date": base_record["date_at"],
-        "exact_signature": dominant_signature,
-        "exact_lat": exact_latitude,
-        "exact_lon": exact_longitude,
-        "center_lat": dominant_cluster["center_lat"],
-        "center_lon": dominant_cluster["center_lon"],
-        "attendance_ids": attendance_ids,
-        "first_in": first_in,
-    }
-
-
-def _build_person_repeat_profile(
-    anchors: list[dict[str, Any]],
-    class_locations: list[models.ClassLocation],
-    location_radii: dict[Any, Any],
-    location_searcher: utils.LocationSearcher | None = None,
-) -> Optional[dict[str, Any]]:
-    if not anchors:
-        return None
-
-    repeat_items = [
-        {
-            "lat": float(anchor["center_lat"]),
-            "lon": float(anchor["center_lon"]),
-            "sort_time": anchor["date"],
-            "sort_id": (int(anchor["attendance_ids"][0]) if anchor["attendance_ids"] else 0),
-            "anchor": anchor,
-        }
-        for anchor in anchors
+        .exclude(staff_id=exclude_staff_id)
+        .values(
+            "staff_id",
+            "staff__pin",
+            "staff__surname",
+            "staff__name",
+            "date_at",
+            "latitude",
+            "longitude",
+        )
+    )
+    days_by_staff: dict[int, set[datetime.date]] = defaultdict(set)
+    names: dict[int, tuple[str, str]] = {}
+    for row in rows:
+        if _exact_point_signature(row["latitude"], row["longitude"]) != signature:
+            continue
+        days_by_staff[int(row["staff_id"])].add(row["date_at"])
+        names[int(row["staff_id"])] = (
+            utils.pin_to_external_format(row["staff__pin"]),
+            f"{row['staff__surname']} {row['staff__name']}".strip(),
+        )
+    shared = [
+        {"pin": names[staff_id][0], "fio": names[staff_id][1], "days": len(days)}
+        for staff_id, days in days_by_staff.items()
     ]
-    repeat_cluster = _cluster_geo_items(
-        repeat_items,
-        SUSPICIOUS_LOCATION_PERSON_REPEAT_RADIUS_M,
-    )[0]
-    repeat_dates = sorted({item["anchor"]["date"].isoformat() for item in repeat_cluster["items"]})
-    attendance_ids = sorted(
-        {
-            attendance_id
-            for item in repeat_cluster["items"]
-            for attendance_id in item["anchor"]["attendance_ids"]
-        }
-    )
-    location_context = _get_nearest_class_location_context(
-        repeat_cluster["center_lat"],
-        repeat_cluster["center_lon"],
-        class_locations,
-        location_radii,
-        location_searcher,
-    )
-    active_days = len(anchors)
-    repeat_days = len(repeat_dates)
-    repeat_pct = round(100.0 * repeat_days / active_days, 1) if active_days else 0.0
-    return {
-        "active_days": active_days,
-        "repeat_days": repeat_days,
-        "repeat_pct": repeat_pct,
-        "center_lat": repeat_cluster["center_lat"],
-        "center_lon": repeat_cluster["center_lon"],
-        "dates": repeat_dates,
-        "attendance_ids": attendance_ids,
-        "location_name": location_context["location_name"],
-        "location_address": location_context["location_address"],
-        "distance_m": location_context["distance_m"],
-        "inside_known_location": location_context["inside_known_location"],
-        "is_actionable": (
-            active_days >= SUSPICIOUS_LOCATION_PERSON_REPEAT_MIN_ACTIVE_DAYS
-            and (repeat_days / active_days) >= SUSPICIOUS_LOCATION_PERSON_REPEAT_MIN_PCT
-        ),
-    }
+    shared.sort(key=lambda item: (-item["days"], item["fio"]))
+    return shared[:SUSPICIOUS_LOCATION_SHARED_WITH_LIMIT]
 
 
 def _build_suspicious_location_patterns_cache_key(
@@ -872,7 +745,6 @@ def _build_suspicious_location_patterns_cache_key(
     date_to_str: str,
     child_department_id: Optional[str],
     staff_pins: list[str],
-    include_medium: bool,
 ) -> str:
     epoch = _get_suspicious_location_patterns_epoch()
     suffix = (
@@ -882,41 +754,8 @@ def _build_suspicious_location_patterns_cache_key(
     if staff_pins:
         normalized_pins = sorted({pin for pin in staff_pins if pin})
         pins_hash = hashlib.sha1(",".join(normalized_pins).encode("utf-8")).hexdigest()
-        return f"suspicious_location_patterns_pins_{pins_hash}_{int(include_medium)}_{suffix}"
-    return f"suspicious_location_patterns_dept_{child_department_id}_{int(include_medium)}_{suffix}"
-
-
-def _sort_reason_codes(reason_codes: set[str]) -> list[str]:
-    priority = {
-        "shared_point": 0,
-        "person_repeat": 1,
-        "multi_day_pattern": 2,
-    }
-    return sorted(reason_codes, key=lambda code: (priority.get(code, 99), code))
-
-
-def _suspicious_candidate_priority(
-    candidate: dict[str, Any],
-    repeat_pct: float,
-    repeat_days: int,
-) -> tuple[Any, ...]:
-    pattern_priority = {
-        "shared_point_exact": 0,
-        "shared_point_near": 1,
-        "person_repeat": 2,
-    }
-    return (
-        candidate["severity_rank"],
-        candidate["group_days"],
-        candidate.get("staff_count", 0),
-        repeat_pct,
-        repeat_days,
-        -pattern_priority.get(candidate["pattern_type"], 99),
-        len(candidate["dates"]),
-        len(candidate["reason"]),
-        round(float(candidate["lat"]), 7),
-        round(float(candidate["lon"]), 7),
-    )
+        return f"suspicious_location_patterns_pins_{pins_hash}_{suffix}"
+    return f"suspicious_location_patterns_dept_{child_department_id}_{suffix}"
 
 
 def calculate_effective_minutes_with_lunch(first_in, last_out):
@@ -2169,13 +2008,6 @@ def department_attendance_confirmation(request):
             type=openapi.TYPE_STRING,
             required=True,
         ),
-        openapi.Parameter(
-            "include_medium",
-            openapi.IN_QUERY,
-            description="Если 1/true, возвращает также medium-кейсы person_repeat.",
-            type=openapi.TYPE_BOOLEAN,
-            required=False,
-        ),
     ],
     responses={
         200: openapi.Response(
@@ -2214,7 +2046,6 @@ def suspicious_location_patterns(request):
     query_staff_pins = _parse_staff_pins_csv(request.query_params.get("staff_pins"))
     header_staff_pins = _parse_staff_pins_header(request.headers.get(STAFF_PINS_HEADER_NAME))
     staff_pins = query_staff_pins or header_staff_pins
-    include_medium = _parse_query_bool(request.query_params.get("include_medium"))
 
     if not date_from_str or not date_to_str:
         return Response(
@@ -2264,7 +2095,6 @@ def suspicious_location_patterns(request):
         date_to_str=date_to_str,
         child_department_id=child_department_id or None,
         staff_pins=staff_pins,
-        include_medium=include_medium,
     )
     cached_payload = Cache.get(cache_key)
     if cached_payload is not None:
@@ -2306,382 +2136,143 @@ def suspicious_location_patterns(request):
     )
 
     lesson_rows = list(
-        models.LessonAttendance.exclude_report_invalid_days(
-            models.LessonAttendance.objects.filter(
-                staff_id__in=staff_ids,
-                date_at__gte=date_from,
-                date_at__lte=date_to,
-                latitude__isnull=False,
-                longitude__isnull=False,
-            )
+        models.LessonAttendance.objects.filter(
+            staff_id__in=staff_ids,
+            date_at__gte=date_from,
+            date_at__lte=date_to,
+            latitude__isnull=False,
+            longitude__isnull=False,
+            staff_image_path__gt="",
         )
-        .values(
-            "id",
-            "staff_id",
-            "date_at",
-            "first_in",
-            "latitude",
-            "longitude",
-        )
-        .order_by("date_at", "staff_id", "first_in", "id")
+        .values("id", "staff_id", "date_at", "first_in", "latitude", "longitude")
+        .order_by("date_at", "first_in", "id")
     )
 
-    lesson_rows_by_staff_day: dict[tuple[int, datetime.date], list[dict[str, Any]]] = defaultdict(
-        list
-    )
+    rows_by_staff: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for row in lesson_rows:
-        lesson_rows_by_staff_day[(int(row["staff_id"]), row["date_at"])].append(row)
+        row["signature"] = _exact_point_signature(row["latitude"], row["longitude"])
+        rows_by_staff[int(row["staff_id"])].append(row)
 
-    anchors_by_staff: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    anchors_by_date: dict[datetime.date, list[dict[str, Any]]] = defaultdict(list)
-    for (_staff_id, _date), rows_for_day in lesson_rows_by_staff_day.items():
-        anchor = _build_day_anchor(rows_for_day)
-        if anchor is None:
-            continue
-        anchors_by_staff[int(anchor["staff_id"])].append(anchor)
-        anchors_by_date[anchor["date"]].append(anchor)
+    location_by_signature: dict[str, dict[str, Any]] = {}
 
-    person_profiles: dict[int, dict[str, Any]] = {}
-    for staff_id, anchors in anchors_by_staff.items():
-        anchors.sort(
-            key=lambda anchor: (
-                anchor["date"],
-                _sort_datetime_value(anchor.get("first_in")),
-                anchor["attendance_ids"][0] if anchor["attendance_ids"] else 0,
-            )
-        )
-        profile = _build_person_repeat_profile(
-            anchors,
-            class_locations,
-            location_radii,
-            location_searcher,
-        )
-        if profile is not None:
-            person_profiles[staff_id] = profile
-
-    daily_exact_signals: list[dict[str, Any]] = []
-    daily_near_signals: list[dict[str, Any]] = []
-    for day, day_anchors in anchors_by_date.items():
-        total_with_attendance = len({anchor["staff_id"] for anchor in day_anchors})
-        if total_with_attendance == 0:
-            continue
-        min_group_count = max(2, get_confirmable_threshold(total_with_attendance))
-        min_group_share = get_min_leader_share(total_with_attendance)
-
-        exact_buckets: dict[str, list[dict[str, Any]]] = defaultdict(list)
-        for anchor in day_anchors:
-            exact_buckets[str(anchor["exact_signature"])].append(anchor)
-        for signature, bucket in exact_buckets.items():
-            distinct_staff_count = len({anchor["staff_id"] for anchor in bucket})
-            share = distinct_staff_count / total_with_attendance
-            if distinct_staff_count < min_group_count or share < min_group_share:
-                continue
-
-            exact_latitude, exact_longitude = map(float, signature.split("|"))
-            location_context = _get_nearest_class_location_context(
-                exact_latitude,
-                exact_longitude,
+    def location_for(signature: str) -> dict[str, Any]:
+        if signature not in location_by_signature:
+            latitude, longitude = map(float, signature.split("|"))
+            location_by_signature[signature] = _get_nearest_class_location_context(
+                latitude,
+                longitude,
                 class_locations,
                 location_radii,
                 location_searcher,
             )
-            exact_bucket_attendance_ids: dict[int, set[int]] = defaultdict(set)
-            exact_bucket_staff_dates: dict[int, set[str]] = defaultdict(set)
-            for anchor in bucket:
-                staff_id = int(anchor["staff_id"])
-                exact_bucket_attendance_ids[staff_id].update(anchor["attendance_ids"])
-                exact_bucket_staff_dates[staff_id].add(day.isoformat())
+        return location_by_signature[signature]
 
-            daily_exact_signals.append(
-                {
-                    "signal_type": "exact",
-                    "exact_signature": signature,
-                    "center_lat": exact_latitude,
-                    "center_lon": exact_longitude,
-                    "date_obj": day,
-                    "date": day.isoformat(),
-                    "staff_count": distinct_staff_count,
-                    "staff_ids": sorted(exact_bucket_attendance_ids.keys()),
-                    "attendance_ids_by_staff": exact_bucket_attendance_ids,
-                    "staff_dates": exact_bucket_staff_dates,
-                    "location_context": location_context,
-                }
-            )
-
-        near_items = [
-            {
-                "lat": float(anchor["center_lat"]),
-                "lon": float(anchor["center_lon"]),
-                "sort_time": day,
-                "sort_id": (anchor["attendance_ids"][0] if anchor["attendance_ids"] else 0),
-                "anchor": anchor,
-            }
-            for anchor in day_anchors
-        ]
-        for near_cluster in _cluster_geo_items(
-            near_items,
-            SUSPICIOUS_LOCATION_GROUP_CLUSTER_RADIUS_M,
-        ):
-            cluster_anchors = [item["anchor"] for item in near_cluster["items"]]
-            distinct_staff_count = len({anchor["staff_id"] for anchor in cluster_anchors})
-            share = distinct_staff_count / total_with_attendance
-            if distinct_staff_count < min_group_count or share < min_group_share:
-                continue
-
-            location_context = _get_nearest_class_location_context(
-                near_cluster["center_lat"],
-                near_cluster["center_lon"],
-                class_locations,
-                location_radii,
-                location_searcher,
-            )
-
-            near_bucket_attendance_ids = defaultdict(set)
-            near_bucket_staff_dates = defaultdict(set)
-            for anchor in cluster_anchors:
-                staff_id = int(anchor["staff_id"])
-                near_bucket_attendance_ids[staff_id].update(anchor["attendance_ids"])
-                near_bucket_staff_dates[staff_id].add(day.isoformat())
-
-            daily_near_signals.append(
-                {
-                    "signal_type": "near",
-                    "center_lat": near_cluster["center_lat"],
-                    "center_lon": near_cluster["center_lon"],
-                    "date_obj": day,
-                    "date": day.isoformat(),
-                    "staff_count": distinct_staff_count,
-                    "staff_ids": sorted(near_bucket_attendance_ids.keys()),
-                    "attendance_ids_by_staff": near_bucket_attendance_ids,
-                    "staff_dates": near_bucket_staff_dates,
-                    "location_context": location_context,
-                }
-            )
-
-    exact_signals_map: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for signal in daily_exact_signals:
-        exact_signals_map[str(signal["exact_signature"])].append(signal)
-    aggregated_exact_patterns: list[dict[str, Any]] = []
-    for signature, signals_by_signature in exact_signals_map.items():
-        exact_latitude, exact_longitude = map(float, signature.split("|"))
-        aggregated_exact_ids: dict[int, set[int]] = defaultdict(set)
-        aggregated_exact_dates: dict[int, set[str]] = defaultdict(set)
-        for signal in signals_by_signature:
-            for staff_id, attendance_ids in signal["attendance_ids_by_staff"].items():
-                aggregated_exact_ids[int(staff_id)].update(attendance_ids)
-            for staff_id, dates_for_staff in signal["staff_dates"].items():
-                aggregated_exact_dates[int(staff_id)].update(dates_for_staff)
-        aggregated_exact_patterns.append(
-            {
-                "pattern_type": "group_exact",
-                "center_lat": exact_latitude,
-                "center_lon": exact_longitude,
-                "location_context": signals_by_signature[0]["location_context"],
-                "attendance_ids_by_staff": aggregated_exact_ids,
-                "staff_dates": aggregated_exact_dates,
-                "signals": sorted(
-                    signals_by_signature,
-                    key=lambda signal: (
-                        signal["date"],
-                        -signal["staff_count"],
-                        round(float(signal["center_lat"]), 7),
-                        round(float(signal["center_lon"]), 7),
-                    ),
-                ),
-                "dates": sorted({signal["date"] for signal in signals_by_signature}),
-            }
-        )
-
-    near_signal_items = [
-        {
-            "lat": float(signal["center_lat"]),
-            "lon": float(signal["center_lon"]),
-            "sort_time": signal["date_obj"],
-            "sort_id": index,
-            "signal": signal,
-        }
-        for index, signal in enumerate(daily_near_signals)
-    ]
-    aggregated_near_patterns: list[dict[str, Any]] = []
-    for near_pattern_cluster in _cluster_geo_items(
-        near_signal_items,
-        SUSPICIOUS_LOCATION_GROUP_CLUSTER_RADIUS_M,
-    ):
-        signals = [item["signal"] for item in near_pattern_cluster["items"]]
-        aggregated_near_ids: dict[int, set[int]] = defaultdict(set)
-        aggregated_near_dates: dict[int, set[str]] = defaultdict(set)
-        for signal in signals:
-            for staff_id, attendance_ids in signal["attendance_ids_by_staff"].items():
-                aggregated_near_ids[int(staff_id)].update(attendance_ids)
-            for staff_id, dates_for_staff in signal["staff_dates"].items():
-                aggregated_near_dates[int(staff_id)].update(dates_for_staff)
-        aggregated_near_patterns.append(
-            {
-                "pattern_type": "shared_point_near",
-                "center_lat": near_pattern_cluster["center_lat"],
-                "center_lon": near_pattern_cluster["center_lon"],
-                "location_context": _get_nearest_class_location_context(
-                    near_pattern_cluster["center_lat"],
-                    near_pattern_cluster["center_lon"],
-                    class_locations,
-                    location_radii,
-                    location_searcher,
-                ),
-                "attendance_ids_by_staff": aggregated_near_ids,
-                "staff_dates": aggregated_near_dates,
-                "signals": sorted(
-                    signals,
-                    key=lambda signal: (
-                        signal["date"],
-                        -signal["staff_count"],
-                        round(float(signal["center_lat"]), 7),
-                        round(float(signal["center_lon"]), 7),
-                    ),
-                ),
-                "dates": sorted({signal["date"] for signal in signals}),
-            }
-        )
-
-    severity_rank = {"medium": 1, "high": 2, "critical": 3}
-    candidates_by_staff: dict[int, list[dict[str, Any]]] = defaultdict(list)
-
-    for pattern in aggregated_exact_patterns:
-        for signal in pattern["signals"]:
-            date_value = str(signal["date"])
-            for staff_id in signal["staff_ids"]:
-                group_days = len(pattern["staff_dates"].get(int(staff_id), ()))
-                severity = "critical" if group_days >= 2 else "high"
-                reason_codes = {"shared_point"}
-                if group_days >= 2:
-                    reason_codes.add("multi_day_pattern")
-                candidates_by_staff[int(staff_id)].append(
-                    {
-                        "pattern_type": "shared_point_exact",
-                        "severity": severity,
-                        "severity_rank": severity_rank[severity],
-                        "group_days": group_days,
-                        "staff_count": int(signal["staff_count"]),
-                        "dates": [date_value],
-                        "lat": round(float(signal["center_lat"]), 7),
-                        "lon": round(float(signal["center_lon"]), 7),
-                        "location_name": signal["location_context"].get("location_name"),
-                        "reason": _sort_reason_codes(reason_codes),
-                    }
-                )
-
-    for pattern in aggregated_near_patterns:
-        for signal in pattern["signals"]:
-            date_value = str(signal["date"])
-            for staff_id in signal["staff_ids"]:
-                group_days = len(pattern["staff_dates"].get(int(staff_id), ()))
-                severity = "critical" if group_days >= 2 else "high"
-                reason_codes = {"shared_point"}
-                if group_days >= 2:
-                    reason_codes.add("multi_day_pattern")
-                candidates_by_staff[int(staff_id)].append(
-                    {
-                        "pattern_type": "shared_point_near",
-                        "severity": severity,
-                        "severity_rank": severity_rank[severity],
-                        "group_days": group_days,
-                        "staff_count": int(signal["staff_count"]),
-                        "dates": [date_value],
-                        "lat": round(float(signal["center_lat"]), 7),
-                        "lon": round(float(signal["center_lon"]), 7),
-                        "location_name": signal["location_context"].get("location_name"),
-                        "reason": _sort_reason_codes(reason_codes),
-                    }
-                )
-
-    if include_medium:
-        for staff_id, profile in person_profiles.items():
-            if not profile["is_actionable"]:
-                continue
-            reason_codes = {"person_repeat"}
-            if len(profile["dates"]) >= 2:
-                reason_codes.add("multi_day_pattern")
-            candidates_by_staff[staff_id].append(
-                {
-                    "pattern_type": "person_repeat",
-                    "severity": "medium",
-                    "severity_rank": severity_rank["medium"],
-                    "group_days": 0,
-                    "staff_count": 1,
-                    "dates": list(profile["dates"]),
-                    "lat": round(float(profile["center_lat"]), 7),
-                    "lon": round(float(profile["center_lon"]), 7),
-                    "location_name": profile["location_name"],
-                    "reason": _sort_reason_codes(reason_codes),
-                }
-            )
-
-    best_candidates_by_staff_date: dict[tuple[int, str], dict[str, Any]] = {}
-    for staff_id, candidates in candidates_by_staff.items():
-        if not candidates:
-            continue
-        repeat_pct = person_profiles.get(staff_id, {}).get("repeat_pct", 0.0)
-        repeat_days = person_profiles.get(staff_id, {}).get("repeat_days", 0)
-        for candidate in candidates:
-            candidate_priority = _suspicious_candidate_priority(
-                candidate,
-                repeat_pct,
-                repeat_days,
-            )
-            for date_value in candidate["dates"]:
-                key = (staff_id, str(date_value))
-                existing = best_candidates_by_staff_date.get(key)
-                if existing is None or candidate_priority > existing["priority"]:
-                    best_candidates_by_staff_date[key] = {
-                        "candidate": candidate,
-                        "priority": candidate_priority,
-                    }
-
+    users_payload: dict[str, dict[str, Any]] = {}
     date_groups: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
-    user_groups: dict[str, dict[str, Any]] = {}
-    highest_severity_by_pin: dict[str, int] = {}
+    for staff_id, rows in rows_by_staff.items():
+        days_by_signature: dict[str, set[datetime.date]] = defaultdict(set)
+        for row in rows:
+            days_by_signature[row["signature"]].add(row["date_at"])
+        repeated = sorted(
+            (
+                (signature, days)
+                for signature, days in days_by_signature.items()
+                if len(days) >= SUSPICIOUS_LOCATION_EXACT_REPEAT_MIN_DAYS
+            ),
+            key=lambda item: (-len(item[1]), item[0]),
+        )
+        if not repeated:
+            continue
 
-    for (staff_id, date_value), selected in sorted(best_candidates_by_staff_date.items()):
-        candidate = selected["candidate"]
+        active_days = len({row["date_at"] for row in rows})
+        repeat_days = len(repeated[0][1])
+        severity = (
+            "critical"
+            if repeat_days >= SUSPICIOUS_LOCATION_CRITICAL_MIN_DAYS
+            and repeat_days / active_days >= SUSPICIOUS_LOCATION_CRITICAL_MIN_SHARE
+            else "high"
+        )
+        evidence = []
+        for signature, days in repeated:
+            latitude, longitude = map(float, signature.split("|"))
+            location = location_for(signature)
+            evidence.append(
+                {
+                    "lat": latitude,
+                    "lon": longitude,
+                    "days": len(days),
+                    "dates": sorted(day.isoformat() for day in days),
+                    "locationName": location["location_name"],
+                    "locationAddress": location["location_address"],
+                    "locationLat": location["location_lat"],
+                    "locationLon": location["location_lon"],
+                    "locationRadiusM": location["radius_m"],
+                    "distanceM": location["distance_m"],
+                    "insideKnownLocation": location["inside_known_location"],
+                    "sharedWith": _shared_exact_point_users(
+                        signature,
+                        exclude_staff_id=staff_id,
+                        date_from=date_from,
+                        date_to=date_to,
+                    ),
+                }
+            )
+
         staff = staff_by_id[staff_id]
         pin_short = utils.pin_to_external_format(staff.pin)
-        person_profile = person_profiles.get(staff_id)
         fio = f"{staff.surname} {staff.name}".strip()
-        date_user_entry = {
-            "fio": fio,
-            "severity": candidate["severity"],
-            "activeDays": person_profile["active_days"] if person_profile else 0,
-            "repeatDays": person_profile["repeat_days"] if person_profile else 0,
-            "repeatPct": person_profile["repeat_pct"] if person_profile else 0.0,
-            "groupDays": candidate["group_days"],
-            "lat": candidate["lat"],
-            "lon": candidate["lon"],
-            "locationName": candidate["location_name"],
-            "reason": list(candidate["reason"]),
-        }
-        user_date_entry = {
-            "severity": candidate["severity"],
-            "groupDays": candidate["group_days"],
-            "lat": candidate["lat"],
-            "lon": candidate["lon"],
-            "locationName": candidate["location_name"],
-            "reason": list(candidate["reason"]),
-        }
-        date_groups[date_value][pin_short] = date_user_entry
-        user_payload = user_groups.setdefault(
-            pin_short,
-            {
+        repeated_signatures = [signature for signature, _days in repeated]
+        rows_by_day: dict[datetime.date, list[dict[str, Any]]] = defaultdict(list)
+        for row in rows:
+            rows_by_day[row["date_at"]].append(row)
+
+        dates_by_date: dict[str, dict[str, Any]] = {}
+        for day in sorted({day for _signature, days in repeated for day in days}):
+            day_rows = rows_by_day[day]
+            day_signatures = {row["signature"] for row in day_rows}
+            signature = next(sig for sig in repeated_signatures if sig in day_signatures)
+            latitude, longitude = map(float, signature.split("|"))
+            day_entry = {
+                "severity": severity,
+                "groupDays": 0,
+                "lat": latitude,
+                "lon": longitude,
+                "locationName": location_for(signature)["location_name"],
+                "reason": ["exact_repeat"],
+                "marks": [
+                    {
+                        "id": int(row["id"]),
+                        "firstIn": timezone.localtime(row["first_in"]).isoformat(),
+                        "lat": float(row["latitude"]),
+                        "lon": float(row["longitude"]),
+                        "repeated": row["signature"] in repeated_signatures,
+                    }
+                    for row in day_rows
+                ],
+            }
+            dates_by_date[day.isoformat()] = day_entry
+            date_groups[day.isoformat()][pin_short] = {
                 "fio": fio,
-                "activeDays": person_profile["active_days"] if person_profile else 0,
-                "repeatDays": person_profile["repeat_days"] if person_profile else 0,
-                "repeatPct": person_profile["repeat_pct"] if person_profile else 0.0,
-                "highestSeverity": candidate["severity"],
-                "datesByDate": {},
-            },
-        )
-        user_payload["datesByDate"][date_value] = user_date_entry
-        if severity_rank[candidate["severity"]] >= highest_severity_by_pin.get(pin_short, 0):
-            highest_severity_by_pin[pin_short] = severity_rank[candidate["severity"]]
-            user_payload["highestSeverity"] = candidate["severity"]
+                "severity": severity,
+                "activeDays": active_days,
+                "repeatDays": repeat_days,
+                "repeatPct": round(100.0 * repeat_days / active_days, 1),
+                "groupDays": 0,
+                "lat": latitude,
+                "lon": longitude,
+                "locationName": day_entry["locationName"],
+                "reason": ["exact_repeat"],
+            }
+
+        users_payload[pin_short] = {
+            "fio": fio,
+            "activeDays": active_days,
+            "repeatDays": repeat_days,
+            "repeatPct": round(100.0 * repeat_days / active_days, 1),
+            "highestSeverity": severity,
+            "evidence": evidence,
+            "datesByDate": dates_by_date,
+        }
 
     dates_payload = {
         date_value: {
@@ -2692,20 +2283,7 @@ def suspicious_location_patterns(request):
         }
         for date_value in sorted(date_groups)
     }
-    users_payload = {
-        pin_short: {
-            "fio": user_groups[pin_short]["fio"],
-            "activeDays": user_groups[pin_short]["activeDays"],
-            "repeatDays": user_groups[pin_short]["repeatDays"],
-            "repeatPct": user_groups[pin_short]["repeatPct"],
-            "highestSeverity": user_groups[pin_short]["highestSeverity"],
-            "datesByDate": {
-                date_value: user_groups[pin_short]["datesByDate"][date_value]
-                for date_value in sorted(user_groups[pin_short]["datesByDate"])
-            },
-        }
-        for pin_short in sorted(user_groups)
-    }
+    users_payload = {pin_short: users_payload[pin_short] for pin_short in sorted(users_payload)}
 
     payload = {
         "summary": {
@@ -4626,7 +4204,9 @@ def child_department_detail(request, child_department_id):
         )
         if not staff_in_department and not (
             direct_only
-            and models.Staff.objects.filter(department_id__in=child_department.subtree_ids()).exists()
+            and models.Staff.objects.filter(
+                department_id__in=child_department.subtree_ids()
+            ).exists()
         ):
             return None
 
@@ -8469,25 +8049,55 @@ def download_examples_zip(request):
         raise Http404("An error occurred while serving the file.")
 
 
-def serve_attendance_media(request, path):
-    attendance_root = Path(settings.ATTENDANCE_ROOT).resolve()
-    requested_path = (attendance_root / path).resolve(strict=False)
+ATTENDANCE_MEDIA_AUTHENTICATION = [
+    SessionAuthenticationAllowTokenOrApiKey,
+    JWTAuthentication,
+    AccessTokenCookieAuthentication,
+]
 
+
+def _attendance_file_response(requested_path: Path) -> HttpResponse | FileResponse:
+    attendance_root = Path(settings.ATTENDANCE_ROOT).resolve()
+    resolved = requested_path.resolve(strict=False)
     try:
-        requested_path.relative_to(attendance_root)
+        relative = resolved.relative_to(attendance_root)
     except ValueError as exc:
         raise Http404("File not found") from exc
-
-    if not requested_path.is_file():
+    if not resolved.is_file():
         raise Http404("File not found")
 
-    content_type, _ = mimetypes.guess_type(requested_path.name)
-    response = FileResponse(
-        requested_path.open("rb"),
-        content_type=content_type or "application/octet-stream",
-    )
+    content_type, _ = mimetypes.guess_type(resolved.name)
+    accel_prefix = getattr(settings, "ATTENDANCE_MEDIA_ACCEL_PREFIX", "")
+    if accel_prefix:
+        response = HttpResponse(content_type=content_type or "application/octet-stream")
+        response["X-Accel-Redirect"] = f"{accel_prefix.rstrip('/')}/{quote(relative.as_posix())}"
+    else:
+        response = FileResponse(
+            resolved.open("rb"),
+            content_type=content_type or "application/octet-stream",
+        )
     response["Cache-Control"] = "private, max-age=300"
+    response["X-Content-Type-Options"] = "nosniff"
     return response
+
+
+@api_view(["GET"])
+@authentication_classes(ATTENDANCE_MEDIA_AUTHENTICATION)
+@permission_classes([permissions.IsAuthenticatedOrAPIKey])
+def lesson_attendance_photo(request, attendance_id: int):
+    record = (
+        models.LessonAttendance.objects.filter(pk=attendance_id).only("staff_image_path").first()
+    )
+    if record is None or not record.staff_image_path:
+        raise Http404("Photo not found")
+    return _attendance_file_response(Path(str(record.staff_image_path)))
+
+
+@api_view(["GET"])
+@authentication_classes(ATTENDANCE_MEDIA_AUTHENTICATION)
+@permission_classes([permissions.IsAuthenticatedOrAPIKey])
+def serve_attendance_media(request, path):
+    return _attendance_file_response(Path(settings.ATTENDANCE_ROOT) / path)
 
 
 @api_view(["GET"])

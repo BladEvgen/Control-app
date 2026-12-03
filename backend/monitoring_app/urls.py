@@ -105,6 +105,11 @@ urlpatterns = [
         name="update_lesson_attendance",
     ),
     path(
+        "api/lesson_attendance/<int:attendance_id>/photo/",
+        views.lesson_attendance_photo,
+        name="lesson_attendance_photo",
+    ),
+    path(
         "api/lesson_attendance/photo_verdicts/",
         views.lesson_attendance_photo_verdicts,
         name="lesson_attendance_photo_verdicts",

@@ -769,6 +769,7 @@ BACKUP_DB_DIR = BASE_DIR.parent / "DB"
 
 # Файлы посещаемости
 ATTENDANCE_URL = "/attendance_media/"
+ATTENDANCE_MEDIA_ACCEL_PREFIX = os.getenv("ATTENDANCE_MEDIA_ACCEL_PREFIX", "").strip()
 _attendance_root_env = os.getenv("ATTENDANCE_ROOT")
 ATTENDANCE_ROOT = (
     Path(_attendance_root_env).expanduser().resolve()
