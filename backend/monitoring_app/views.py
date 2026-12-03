@@ -16,7 +16,7 @@ from collections import Counter, defaultdict
 from contextlib import AbstractContextManager
 from io import BytesIO
 from pathlib import Path
-from typing import Any, List, Optional, Tuple, cast
+from typing import Any, Iterable, List, Optional, Tuple, cast
 from urllib.parse import quote
 
 from celery.result import AsyncResult
@@ -105,6 +105,15 @@ from monitoring_app.photo_ws_broadcast import (
     broadcast_lesson_attendance_photo_meta_updates,
 )
 from monitoring_app.services import attendance_day, building_attendance_report
+from monitoring_app.shared_points import (
+    MIN_MATCH_DECIMALS,
+    Point,
+    _distance_m,
+    merge_same_points,
+    point_cell,
+    point_signature,
+    same_point,
+)
 from monitoring_app.signals import (
     invalidate_class_location_cache_impl,
     invalidate_public_holiday_cache_impl,
@@ -446,16 +455,128 @@ CAPTURE_META_PAYLOAD_SCHEMA = openapi.Schema(
 )
 
 
-SUSPICIOUS_LOCATION_PATTERNS_CACHE_VERSION = "v15"
+_INT = openapi.Schema(type=openapi.TYPE_INTEGER)
+_STR = openapi.Schema(type=openapi.TYPE_STRING)
+_NUM = openapi.Schema(type=openapi.TYPE_NUMBER)
+_BOOL = openapi.Schema(type=openapi.TYPE_BOOLEAN)
+SHARED_POINT_CHAIN_SCHEMA = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    description=(
+        "Цепочка: в один день на одном занятии в одной точке по очереди отметились разные "
+        "студенты. Пересчитывается фоном каждые 5 минут и при сохранении отметки."
+    ),
+    properties={
+        "id": _INT,
+        "date": openapi.Schema(type=openapi.TYPE_STRING, format=openapi.FORMAT_DATE),
+        "lat": _NUM,
+        "lon": _NUM,
+        "peopleCount": _INT,
+        "marksCount": _INT,
+        "spanSeconds": _INT,
+        "minGapSeconds": openapi.Schema(type=openapi.TYPE_INTEGER, x_nullable=True),
+        "severity": openapi.Schema(type=openapi.TYPE_STRING, enum=["high", "critical"]),
+        "locationName": openapi.Schema(type=openapi.TYPE_STRING, x_nullable=True),
+        "locationAddress": openapi.Schema(type=openapi.TYPE_STRING, x_nullable=True),
+        "locationLat": openapi.Schema(type=openapi.TYPE_NUMBER, x_nullable=True),
+        "locationLon": openapi.Schema(type=openapi.TYPE_NUMBER, x_nullable=True),
+        "locationRadiusM": openapi.Schema(type=openapi.TYPE_NUMBER, x_nullable=True),
+        "distanceM": openapi.Schema(type=openapi.TYPE_NUMBER, x_nullable=True),
+        "insideKnownLocation": _BOOL,
+        "members": openapi.Schema(
+            type=openapi.TYPE_ARRAY,
+            items=openapi.Schema(
+                type=openapi.TYPE_OBJECT,
+                properties={
+                    "pin": _STR,
+                    "fio": _STR,
+                    "attendanceId": _INT,
+                    "firstIn": openapi.Schema(
+                        type=openapi.TYPE_STRING, format=openapi.FORMAT_DATETIME
+                    ),
+                    "order": _INT,
+                    "gapSeconds": openapi.Schema(type=openapi.TYPE_INTEGER, x_nullable=True),
+                    "simultaneous": openapi.Schema(
+                        type=openapi.TYPE_BOOLEAN,
+                        description="Рядом, ближе 20 с, отметка другого человека: не флажок.",
+                    ),
+                    "subject": _STR,
+                    "tutor": _STR,
+                    "isSelf": _BOOL,
+                },
+            ),
+        ),
+        "radiusM": openapi.Schema(
+            type=openapi.TYPE_NUMBER,
+            description="Радиус «одной точки» из настроек посещаемости, м.",
+        ),
+        "lessonMarks": openapi.Schema(
+            type=openapi.TYPE_ARRAY,
+            description=(
+                "Все фото-отметки этого занятия (день + преподаватель). samePoint: координаты "
+                "совпали с точкой цепочки до знака; nearby: ближе radiusM (или совпали); "
+                "distanceM: метров до неё."
+            ),
+            items=openapi.Schema(
+                type=openapi.TYPE_OBJECT,
+                properties={
+                    "attendanceId": _INT,
+                    "pin": _STR,
+                    "fio": _STR,
+                    "group": openapi.Schema(type=openapi.TYPE_STRING, x_nullable=True),
+                    "firstIn": openapi.Schema(
+                        type=openapi.TYPE_STRING, format=openapi.FORMAT_DATETIME
+                    ),
+                    "lat": _NUM,
+                    "lon": _NUM,
+                    "samePoint": _BOOL,
+                    "nearby": _BOOL,
+                    "distanceM": _NUM,
+                },
+            ),
+        ),
+    },
+)
+SUSPICIOUS_LOCATION_USER_SCHEMA = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    properties={
+        "fio": _STR,
+        "activeDays": _INT,
+        "repeatDays": _INT,
+        "repeatPct": _NUM,
+        "chainDays": _INT,
+        "highestSeverity": openapi.Schema(type=openapi.TYPE_STRING, enum=["high", "critical"]),
+        "evidence": openapi.Schema(
+            type=openapi.TYPE_ARRAY, items=openapi.Schema(type=openapi.TYPE_OBJECT)
+        ),
+        "chains": openapi.Schema(type=openapi.TYPE_ARRAY, items=SHARED_POINT_CHAIN_SCHEMA),
+        "datesByDate": openapi.Schema(
+            type=openapi.TYPE_OBJECT,
+            description=(
+                "День: severity, lat, lon, locationName, reason (exact_repeat, "
+                "shared_point_day), chainIds и marks с флагами repeated и chained."
+            ),
+            additional_properties=openapi.Schema(type=openapi.TYPE_OBJECT),
+        ),
+    },
+)
+
+
+SUSPICIOUS_LOCATION_PATTERNS_CACHE_VERSION = "v19"
 SUSPICIOUS_LOCATION_PATTERNS_CACHE_TTL = 60 * 60
 SUSPICIOUS_LOCATION_EXACT_REPEAT_MIN_DAYS = 3
 SUSPICIOUS_LOCATION_CRITICAL_MIN_DAYS = 5
 SUSPICIOUS_LOCATION_CRITICAL_MIN_SHARE = 0.5
 SUSPICIOUS_LOCATION_SHARED_WITH_LIMIT = 20
+SHARED_POINT_CRITICAL_PEOPLE = 3
+SUSPICIOUS_LOCATION_SEVERITY_RANK = {"high": 1, "critical": 2}
 SUSPICIOUS_LOCATION_REASON_LEGEND = {
     "exact_repeat": (
         "В разные дни отметка пришла из одной и той же точки: широта и долгота совпадают "
-        "до 7-го знака (около 1 см). Живой GPS так не повторяется — сверьте фото."
+        "до 7-го знака (около 1 см). Живой GPS так не повторяется. Сверьте фото."
+    ),
+    "shared_point_day": (
+        "Несколько студентов одного занятия отметились из одной точки по очереди, с шагом в минуты. "
+        "Так выглядит отметка за других с одного телефона. Сверьте лица на фото."
     ),
 }
 
@@ -802,50 +923,70 @@ def _get_nearest_class_location_context(
     }
 
 
-def _exact_point_signature(latitude: Any, longitude: Any) -> str:
-    return f"{float(latitude):.7f}|{float(longitude):.7f}"
+def _exact_point_candidates(
+    points: Iterable[Point],
+    *,
+    date_from: datetime.date,
+    date_to: datetime.date,
+) -> dict[tuple[int, int], list[dict[str, Any]]]:
+    margin = 10**-MIN_MATCH_DECIMALS
+    boxes = Q()
+    for latitude, longitude in set(points):
+        boxes |= Q(
+            latitude__gte=latitude - margin,
+            latitude__lte=latitude + margin,
+            longitude__gte=longitude - margin,
+            longitude__lte=longitude + margin,
+        )
+    cells: dict[tuple[int, int], list[dict[str, Any]]] = defaultdict(list)
+    if not boxes:
+        return cells
+    for row in models.LessonAttendance.objects.filter(
+        boxes, date_at__gte=date_from, date_at__lte=date_to, staff_image_path__gt=""
+    ).values(
+        "id",
+        "staff_id",
+        "staff__pin",
+        "staff__surname",
+        "staff__name",
+        "date_at",
+        "latitude",
+        "longitude",
+    ):
+        row["point"] = (float(row["latitude"]), float(row["longitude"]))
+        cells[point_cell(row["point"])].append(row)
+    return cells
 
 
 def _shared_exact_point_users(
-    signature: str,
+    points: Iterable[Point],
     *,
     exclude_staff_id: int,
-    date_from: datetime.date,
-    date_to: datetime.date,
+    candidates: dict[tuple[int, int], list[dict[str, Any]]],
 ) -> list[dict[str, Any]]:
-    latitude, longitude = map(float, signature.split("|"))
-    half_step = 0.00000005
-    rows = (
-        models.LessonAttendance.objects.filter(
-            date_at__gte=date_from,
-            date_at__lte=date_to,
-            staff_image_path__gt="",
-            latitude__gte=latitude - half_step,
-            latitude__lte=latitude + half_step,
-            longitude__gte=longitude - half_step,
-            longitude__lte=longitude + half_step,
-        )
-        .exclude(staff_id=exclude_staff_id)
-        .values(
-            "staff_id",
-            "staff__pin",
-            "staff__surname",
-            "staff__name",
-            "date_at",
-            "latitude",
-            "longitude",
-        )
-    )
     days_by_staff: dict[int, set[datetime.date]] = defaultdict(set)
     names: dict[int, tuple[str, str]] = {}
-    for row in rows:
-        if _exact_point_signature(row["latitude"], row["longitude"]) != signature:
-            continue
-        days_by_staff[int(row["staff_id"])].add(row["date_at"])
-        names[int(row["staff_id"])] = (
-            utils.pin_to_external_format(row["staff__pin"]),
-            f"{row['staff__surname']} {row['staff__name']}".strip(),
-        )
+    matched: set[int] = set()
+    for point in points:
+        cell_row, cell_col = point_cell(point)
+        for row in (
+            row
+            for d_row in (-1, 0, 1)
+            for d_col in (-1, 0, 1)
+            for row in candidates.get((cell_row + d_row, cell_col + d_col), ())
+        ):
+            if (
+                row["id"] in matched
+                or row["staff_id"] == exclude_staff_id
+                or not same_point(row["point"], point)
+            ):
+                continue
+            matched.add(row["id"])
+            days_by_staff[int(row["staff_id"])].add(row["date_at"])
+            names[int(row["staff_id"])] = (
+                utils.pin_to_external_format(row["staff__pin"]),
+                f"{row['staff__surname']} {row['staff__name']}".strip(),
+            )
     shared = [
         {"pin": names[staff_id][0], "fio": names[staff_id][1], "days": len(days)}
         for staff_id, days in days_by_staff.items()
@@ -2143,7 +2284,7 @@ def department_attendance_confirmation(request):
                     ),
                     "usersByPin": openapi.Schema(
                         type=openapi.TYPE_OBJECT,
-                        additional_properties=openapi.Schema(type=openapi.TYPE_OBJECT),
+                        additional_properties=SUSPICIOUS_LOCATION_USER_SCHEMA,
                     ),
                 },
             ),
@@ -2265,9 +2406,13 @@ def suspicious_location_patterns(request):
         .order_by("date_at", "first_in", "id")
     )
 
+    merged_points = merge_same_points(
+        (float(row["latitude"]), float(row["longitude"])) for row in lesson_rows
+    )
     rows_by_staff: dict[int, list[dict[str, Any]]] = defaultdict(list)
     for row in lesson_rows:
-        row["signature"] = _exact_point_signature(row["latitude"], row["longitude"])
+        row["point"] = (float(row["latitude"]), float(row["longitude"]))
+        row["signature"] = point_signature(*merged_points[row["point"]])
         rows_by_staff[int(row["staff_id"])].append(row)
 
     location_by_signature: dict[str, dict[str, Any]] = {}
@@ -2284,14 +2429,163 @@ def suspicious_location_patterns(request):
             )
         return location_by_signature[signature]
 
+    chain_marks = list(
+        models.SharedPointChainMark.objects.filter(
+            chain_id__in=models.SharedPointChainMark.objects.filter(
+                staff_id__in=staff_ids,
+                simultaneous=False,
+                chain__sequential=True,
+                chain__date_at__gte=date_from,
+                chain__date_at__lte=date_to,
+            ).values("chain_id")
+        )
+        .select_related("chain", "staff__department", "attendance")
+        .only(
+            "id",
+            "chain_id",
+            "staff_id",
+            "attendance_id",
+            "order",
+            "gap_seconds",
+            "simultaneous",
+            "chain__id",
+            "chain__date_at",
+            "chain__tutor_id",
+            "chain__signature",
+            "chain__latitude",
+            "chain__longitude",
+            "chain__people_count",
+            "chain__marks_count",
+            "chain__span_seconds",
+            "chain__min_gap_seconds",
+            "staff__pin",
+            "staff__surname",
+            "staff__name",
+            "staff__department__name",
+            "attendance__first_in",
+            "attendance__subject_name",
+            "attendance__tutor",
+        )
+        .order_by("chain__date_at", "chain_id", "order")
+    )
+    members_by_chain: dict[int, list[models.SharedPointChainMark]] = defaultdict(list)
+    chains_by_staff: dict[int, dict[int, models.SharedPointChain]] = defaultdict(dict)
+    chain_attendance_ids: set[int] = set()
+    for mark in chain_marks:
+        members_by_chain[mark.chain_id].append(mark)
+        if mark.staff_id in staff_by_id and not mark.simultaneous:
+            chain_attendance_ids.add(mark.attendance_id)
+            chains_by_staff[mark.staff_id].setdefault(mark.chain_id, mark.chain)
+
+    shared_point_radius_m = models.AttendanceSettings.load().shared_point_radius_m
+    lesson_keys = {(mark.chain.date_at, mark.chain.tutor_id) for mark in chain_marks}
+    lesson_marks: dict[tuple[datetime.date, int], list[models.LessonAttendance]] = defaultdict(list)
+    if lesson_keys:
+        lesson_filter = Q()
+        for day, tutor_id in lesson_keys:
+            lesson_filter |= Q(date_at=day, tutor_id=tutor_id)
+        for row in (
+            models.LessonAttendance.objects.filter(
+                lesson_filter,
+                latitude__isnull=False,
+                longitude__isnull=False,
+                staff_image_path__gt="",
+            )
+            .select_related("staff__department")
+            .only(
+                "id",
+                "date_at",
+                "tutor_id",
+                "first_in",
+                "latitude",
+                "longitude",
+                "staff__pin",
+                "staff__surname",
+                "staff__name",
+                "staff__department__name",
+            )
+            .order_by("first_in", "id")
+        ):
+            lesson_marks[(row.date_at, row.tutor_id)].append(row)
+
+    def lesson_mark_payload(row: models.LessonAttendance, point: Point) -> dict[str, Any]:
+        latitude, longitude = float(row.latitude), float(row.longitude)
+        exact = same_point((latitude, longitude), point)
+        distance_m = _distance_m(point[0], point[1], latitude, longitude)
+        return {
+            "attendanceId": row.id,
+            "pin": utils.pin_to_external_format(row.staff.pin),
+            "fio": f"{row.staff.surname} {row.staff.name}".strip(),
+            "group": row.staff.department.name if row.staff.department else None,
+            "firstIn": timezone.localtime(row.first_in).isoformat(),
+            "lat": latitude,
+            "lon": longitude,
+            "samePoint": exact,
+            "nearby": exact or distance_m <= shared_point_radius_m,
+            "distanceM": round(distance_m, 1),
+        }
+
+    def chain_payload(chain: models.SharedPointChain, staff_id: int) -> dict[str, Any]:
+        location = location_for(point_signature(chain.latitude, chain.longitude))
+        point = (float(chain.latitude), float(chain.longitude))
+        chain_groups = {member.staff.department_id for member in members_by_chain[chain.id]}
+        return {
+            "id": chain.id,
+            "date": chain.date_at.isoformat(),
+            "lat": chain.latitude,
+            "lon": chain.longitude,
+            "peopleCount": chain.people_count,
+            "marksCount": chain.marks_count,
+            "spanSeconds": chain.span_seconds,
+            "minGapSeconds": chain.min_gap_seconds,
+            "severity": (
+                "critical" if chain.people_count >= SHARED_POINT_CRITICAL_PEOPLE else "high"
+            ),
+            "locationName": location["location_name"],
+            "locationAddress": location["location_address"],
+            "locationLat": location["location_lat"],
+            "locationLon": location["location_lon"],
+            "locationRadiusM": location["radius_m"],
+            "distanceM": location["distance_m"],
+            "insideKnownLocation": location["inside_known_location"],
+            "members": [
+                {
+                    "pin": utils.pin_to_external_format(member.staff.pin),
+                    "fio": f"{member.staff.surname} {member.staff.name}".strip(),
+                    "group": member.staff.department.name if member.staff.department else None,
+                    "attendanceId": member.attendance_id,
+                    "firstIn": timezone.localtime(member.attendance.first_in).isoformat(),
+                    "order": member.order,
+                    "gapSeconds": member.gap_seconds,
+                    "simultaneous": member.simultaneous,
+                    "subject": member.attendance.subject_name,
+                    "tutor": member.attendance.tutor,
+                    "isSelf": member.staff_id == staff_id,
+                }
+                for member in members_by_chain[chain.id]
+            ],
+            "radiusM": shared_point_radius_m,
+            "lessonMarks": [
+                lesson_mark_payload(row, point)
+                for row in lesson_marks[(chain.date_at, chain.tutor_id)]
+                if row.staff.department_id in chain_groups
+            ],
+        }
+
+    def top_severity(values: list[str]) -> str:
+        return max(values, key=lambda value: SUSPICIOUS_LOCATION_SEVERITY_RANK.get(value, 0))
+
     users_payload: dict[str, dict[str, Any]] = {}
     date_groups: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
     marks_by_id: dict[int, dict[str, Any]] = {}
+    repeated_by_staff: dict[int, list[tuple[str, set[datetime.date]]]] = {}
+    points_by_staff_signature: dict[tuple[int, str], set[Point]] = defaultdict(set)
     for staff_id, rows in rows_by_staff.items():
         days_by_signature: dict[str, set[datetime.date]] = defaultdict(set)
         for row in rows:
             days_by_signature[row["signature"]].add(row["date_at"])
-        repeated = sorted(
+            points_by_staff_signature[(staff_id, row["signature"])].add(row["point"])
+        repeated_by_staff[staff_id] = sorted(
             (
                 (signature, days)
                 for signature, days in days_by_signature.items()
@@ -2299,11 +2593,28 @@ def suspicious_location_patterns(request):
             ),
             key=lambda item: (-len(item[1]), item[0]),
         )
-        if not repeated:
+    shared_candidates = _exact_point_candidates(
+        (
+            point
+            for staff_id, repeated in repeated_by_staff.items()
+            for signature, _days in repeated
+            for point in points_by_staff_signature[(staff_id, signature)]
+        ),
+        date_from=date_from,
+        date_to=date_to,
+    )
+
+    for staff_id, rows in rows_by_staff.items():
+        repeated = repeated_by_staff[staff_id]
+        staff_chains = [
+            chain_payload(chain, staff_id) for chain in chains_by_staff[staff_id].values()
+        ]
+        if not repeated and not staff_chains:
             continue
 
         active_days = len({row["date_at"] for row in rows})
-        repeat_days = len(repeated[0][1])
+        repeat_days = len(repeated[0][1]) if repeated else 0
+        repeat_pct = round(100.0 * repeat_days / active_days, 1)
         severity = (
             "critical"
             if repeat_days >= SUSPICIOUS_LOCATION_CRITICAL_MIN_DAYS
@@ -2328,10 +2639,9 @@ def suspicious_location_patterns(request):
                     "distanceM": location["distance_m"],
                     "insideKnownLocation": location["inside_known_location"],
                     "sharedWith": _shared_exact_point_users(
-                        signature,
+                        sorted(points_by_staff_signature[(staff_id, signature)]),
                         exclude_staff_id=staff_id,
-                        date_from=date_from,
-                        date_to=date_to,
+                        candidates=shared_candidates,
                     ),
                 }
             )
@@ -2340,23 +2650,46 @@ def suspicious_location_patterns(request):
         pin_short = utils.pin_to_external_format(staff.pin)
         fio = f"{staff.surname} {staff.name}".strip()
         repeated_signatures = [signature for signature, _days in repeated]
+        repeat_day_set = {day for _signature, days in repeated for day in days}
+        chains_by_day: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for chain in staff_chains:
+            chains_by_day[chain["date"]].append(chain)
         rows_by_day: dict[datetime.date, list[dict[str, Any]]] = defaultdict(list)
         for row in rows:
             rows_by_day[row["date_at"]].append(row)
 
         dates_by_date: dict[str, dict[str, Any]] = {}
-        for day in sorted({day for _signature, days in repeated for day in days}):
+        for day in sorted(
+            repeat_day_set
+            | {row["date_at"] for row in rows if row["date_at"].isoformat() in chains_by_day}
+        ):
+            day_key = day.isoformat()
             day_rows = rows_by_day[day]
-            day_signatures = {row["signature"] for row in day_rows}
-            signature = next(sig for sig in repeated_signatures if sig in day_signatures)
-            latitude, longitude = map(float, signature.split("|"))
+            day_chains = chains_by_day.get(day_key, [])
+            reasons: list[str] = []
+            severities: list[str] = []
+            if day in repeat_day_set:
+                day_signatures = {row["signature"] for row in day_rows}
+                signature = next(sig for sig in repeated_signatures if sig in day_signatures)
+                latitude, longitude = map(float, signature.split("|"))
+                location_name = location_for(signature)["location_name"]
+                reasons.append("exact_repeat")
+                severities.append(severity)
+            else:
+                latitude, longitude = day_chains[0]["lat"], day_chains[0]["lon"]
+                location_name = day_chains[0]["locationName"]
+            if day_chains:
+                reasons.append("shared_point_day")
+                severities.extend(chain["severity"] for chain in day_chains)
+            day_severity = top_severity(severities)
             day_entry = {
-                "severity": severity,
+                "severity": day_severity,
                 "groupDays": 0,
                 "lat": latitude,
                 "lon": longitude,
-                "locationName": location_for(signature)["location_name"],
-                "reason": ["exact_repeat"],
+                "locationName": location_name,
+                "reason": reasons,
+                "chainIds": [chain["id"] for chain in day_chains],
                 "marks": [
                     {
                         "id": int(row["id"]),
@@ -2364,33 +2697,38 @@ def suspicious_location_patterns(request):
                         "lat": float(row["latitude"]),
                         "lon": float(row["longitude"]),
                         "repeated": row["signature"] in repeated_signatures,
+                        "chained": int(row["id"]) in chain_attendance_ids,
                         "meta": None,
                     }
                     for row in day_rows
                 ],
             }
             marks_by_id.update((mark["id"], mark) for mark in day_entry["marks"])
-            dates_by_date[day.isoformat()] = day_entry
-            date_groups[day.isoformat()][pin_short] = {
+            dates_by_date[day_key] = day_entry
+            date_groups[day_key][pin_short] = {
                 "fio": fio,
-                "severity": severity,
+                "severity": day_severity,
                 "activeDays": active_days,
                 "repeatDays": repeat_days,
-                "repeatPct": round(100.0 * repeat_days / active_days, 1),
+                "repeatPct": repeat_pct,
                 "groupDays": 0,
                 "lat": latitude,
                 "lon": longitude,
-                "locationName": day_entry["locationName"],
-                "reason": ["exact_repeat"],
+                "locationName": location_name,
+                "reason": reasons,
             }
 
         users_payload[pin_short] = {
             "fio": fio,
             "activeDays": active_days,
             "repeatDays": repeat_days,
-            "repeatPct": round(100.0 * repeat_days / active_days, 1),
-            "highestSeverity": severity,
+            "repeatPct": repeat_pct,
+            "chainDays": len(chains_by_day),
+            "highestSeverity": top_severity(
+                ([severity] if repeated else []) + [chain["severity"] for chain in staff_chains]
+            ),
             "evidence": evidence,
+            "chains": staff_chains,
             "datesByDate": dates_by_date,
         }
 

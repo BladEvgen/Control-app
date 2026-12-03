@@ -5,6 +5,7 @@ from uuid import uuid4
 
 from asgiref.sync import async_to_sync
 from channels.layers import get_channel_layer
+from django.core.cache import cache as django_cache
 from django.db import transaction
 from django.db.models.signals import post_delete, post_save
 from django.dispatch import receiver
@@ -46,6 +47,7 @@ STATE_UPDATED_META = "UPDATED_META"
 STATE_DELETED = "DELETED"
 SUSPICIOUS_LOCATION_PATTERNS_EPOCH_CACHE_KEY = "suspicious_location_patterns_epoch"
 SUSPICIOUS_LOCATION_PATTERNS_EPOCH_TTL = 365 * 24 * 60 * 60
+SHARED_POINT_REBUILD_LOCK_PREFIX = "shared_point_rebuild"
 
 
 def sanitize_group_name(name):
@@ -143,8 +145,17 @@ def _invalidate_lesson_attendance_cache(instance):
     def _invalidate() -> None:
         invalidate_attendance_scope([staff_id], [day])
         bump_suspicious_location_patterns_epoch()
+        _enqueue_shared_point_rebuild(day)
 
     transaction.on_commit(_invalidate)
+
+
+def _enqueue_shared_point_rebuild(day) -> None:
+    if not day or not django_cache.add(f"{SHARED_POINT_REBUILD_LOCK_PREFIX}_{day}", 1, 60):
+        return
+    from monitoring_app.tasks import rebuild_shared_point_chains_task
+
+    cast(Any, rebuild_shared_point_chains_task).apply_async(kwargs={"day": str(day)}, countdown=60)
 
 
 @receiver(post_save, sender=LessonAttendance)

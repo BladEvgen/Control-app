@@ -51,6 +51,7 @@ from monitoring_app.consumers import (
 from monitoring_app.models import (
     AbsentReason,
     APIKey,
+    AttendanceSettings,
     ChildDepartment,
     ClassLocation,
     LessonAttendance,
@@ -58,9 +59,11 @@ from monitoring_app.models import (
     Position,
     PublicHoliday,
     RemoteWork,
+    SharedPointChain,
     Staff,
     StaffAttendance,
 )
+from monitoring_app.shared_points import rebuild_shared_point_chains
 from monitoring_app.views import get_staff_detail
 
 if TYPE_CHECKING:
@@ -148,7 +151,7 @@ class StaffDetailTest(TestCase):
             first_in=event_dt,
             last_out=event_dt + timedelta(hours=1),
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             date_at=event_dt.date(),
             photo_spoof_status=auto_status,
             photo_manual_verdict=manual_verdict,
@@ -391,7 +394,7 @@ class LessonAttendanceDayLevelApiFiltersTest(APITestCase):
             name="Абылай",
             address="Проспект Абылай хана, 51/53",
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
         )
         self.target_day = datetime(2026, 3, 10).date()
 
@@ -419,7 +422,7 @@ class LessonAttendanceDayLevelApiFiltersTest(APITestCase):
             first_in=first_in,
             last_out=first_in + timedelta(hours=1),
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             date_at=self.target_day,
             photo_spoof_status=auto_status,
             photo_manual_verdict=manual_verdict,
@@ -539,7 +542,7 @@ class LessonTaskStatusTest(APITestCase):
             tutor_id=1,
             first_in=timezone.now(),
             latitude=43.207674,
-            longitude=76.851377,
+            longitude=71.851377,
         )
         self.task_id = "some-task-id"
         self.api_key = APIKey.objects.create(key_name="Test Key", created_by=self.user)
@@ -558,19 +561,19 @@ class LessonTaskStatusTest(APITestCase):
 
 class LessonAttendanceBatchTaskTest(TestCase):
     def test_matches_staff_pin_case_insensitively(self):
-        staff = Staff.objects.create(pin="S27932S", name="Test", surname="Staff")
+        staff = Staff.objects.create(pin="S91001S", name="Test", surname="Staff")
         first_in = timezone.now()
 
         result = monitoring_tasks.process_lesson_attendance_batch(
             [
                 {
-                    "staff_pin": "s27932s",
+                    "staff_pin": "s91001s",
                     "subject_name": "Subject",
                     "tutor_id": 1067,
                     "tutor": "Tutor",
                     "first_in": first_in,
                     "latitude": 43.2,
-                    "longitude": 76.8,
+                    "longitude": 71.8,
                 }
             ],
             None,
@@ -581,7 +584,7 @@ class LessonAttendanceBatchTaskTest(TestCase):
         self.assertEqual(LessonAttendance.objects.get().staff, staff)
 
     def test_uses_local_first_in_date(self):
-        staff = Staff.objects.create(pin="S38234S", name="Test", surname="Staff")
+        staff = Staff.objects.create(pin="S91002S", name="Test", surname="Staff")
 
         monitoring_tasks.process_lesson_attendance_batch(
             [
@@ -592,7 +595,7 @@ class LessonAttendanceBatchTaskTest(TestCase):
                     "tutor": "Tutor",
                     "first_in": "2026-10-16T03:00:41+05:00",
                     "latitude": 43.2,
-                    "longitude": 76.8,
+                    "longitude": 71.8,
                 }
             ],
             None,
@@ -609,12 +612,12 @@ class LessonAttendanceBatchTaskTest(TestCase):
             "tutor": "Tutor",
             "first_in": "2026-11-26T09:02:36+05:00",
             "latitude": 43.209539,
-            "longitude": 76.898852,
+            "longitude": 71.898852,
             "capture_meta": capture_meta,
         }
 
     def test_saves_capture_meta_with_signals(self):
-        staff = Staff.objects.create(pin="S30262S", name="Test", surname="Staff")
+        staff = Staff.objects.create(pin="S91262S", name="Test", surname="Staff")
         meta = {
             "server": {"received_at": "2026-11-26T09:02:36+05:00", "ip": "95.56.1.1"},
             "location": {"logged_at": "2026-11-26T09:01:10+05:00", "ip": "10.0.0.5"},
@@ -634,7 +637,7 @@ class LessonAttendanceBatchTaskTest(TestCase):
         self.assertEqual(capture.signals, ["device_clock_off"])
 
     def test_broken_capture_meta_does_not_block_attendance(self):
-        staff = Staff.objects.create(pin="S30263S", name="Test", surname="Staff")
+        staff = Staff.objects.create(pin="S91263S", name="Test", surname="Staff")
 
         result = monitoring_tasks.process_lesson_attendance_batch(
             [self._record(staff, "not-an-object")], None, None
@@ -659,7 +662,7 @@ class LessonAttendanceBatchTaskTest(TestCase):
         )
 
     def test_photo_is_analyzed_without_client_meta(self):
-        staff = Staff.objects.create(pin="S30264S", name="Test", surname="Staff")
+        staff = Staff.objects.create(pin="S91264S", name="Test", surname="Staff")
         image = _jpeg_bytes((10, 20, 30))
 
         capture = self._create_with_photo(staff, image)
@@ -669,8 +672,8 @@ class LessonAttendanceBatchTaskTest(TestCase):
         self.assertEqual(capture.signals, [])
 
     def test_same_photo_and_device_across_people(self):
-        first = Staff.objects.create(pin="S30265S", name="A", surname="A")
-        second = Staff.objects.create(pin="S30266S", name="B", surname="B")
+        first = Staff.objects.create(pin="S91265S", name="A", surname="A")
+        second = Staff.objects.create(pin="S91266S", name="B", surname="B")
         image = _jpeg_bytes((90, 90, 90))
         device = {"client": {"camera_device_id": "a1b2c3"}}
 
@@ -690,7 +693,7 @@ class LessonAttendanceBatchTaskTest(TestCase):
             "tutor": "Иванов И. И.",
             "first_in": first_in,
             "latitude": 43.2389,
-            "longitude": 76.8897,
+            "longitude": 71.8897,
         }
 
         with self.assertLogs("monitoring_app.tasks", level="WARNING") as captured:
@@ -766,12 +769,12 @@ class CaptureMetaSignalsTest(SimpleTestCase):
                     "geo_accuracy_min": 8,
                     "geo_accuracy_max": 14,
                     "geo_latitude": 43.20955,
-                    "geo_longitude": 76.89886,
+                    "geo_longitude": 71.89886,
                 },
             }
         )
 
-        self.assertEqual(build_signals(meta, latitude=43.209539, longitude=76.898852), [])
+        self.assertEqual(build_signals(meta, latitude=43.209539, longitude=71.898852), [])
 
     def test_desktop_cheater_collects_every_signal(self):
         meta = normalize_capture_meta(
@@ -805,13 +808,13 @@ class CaptureMetaSignalsTest(SimpleTestCase):
                     "geo_accuracy_min": 5,
                     "geo_accuracy_max": 5,
                     "geo_latitude": 43.30,
-                    "geo_longitude": 76.90,
+                    "geo_longitude": 71.90,
                 },
             }
         )
 
         self.assertEqual(
-            build_signals(meta, latitude=43.209539, longitude=76.898852),
+            build_signals(meta, latitude=43.209539, longitude=71.898852),
             [
                 "virtual_camera",
                 "automation",
@@ -927,7 +930,7 @@ class LessonAttendanceAutoCloseTaskTest(TestCase):
             first_in=first_in,
             last_out=None,
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             date_at=date_at or first_in.date(),
         )
 
@@ -1026,7 +1029,7 @@ class LessonAttendanceAutoCloseTaskTest(TestCase):
                 tutor="Tutor",
                 first_in=first_in,
                 latitude=43.2389,
-                longitude=76.8897,
+                longitude=71.8897,
                 date_at=first_in.date(),
             )
             for _ in range(2500)
@@ -1391,7 +1394,7 @@ class ClassLocationAdminAttendanceStatsTest(TestCase):
             name="Точка А",
             address="Адрес А",
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             acceptance_radius_m=90,
         )
 
@@ -1438,14 +1441,14 @@ class ClassLocationAdminAttendanceStatsTest(TestCase):
             name="Точка B",
             address="Адрес B",
             latitude=43.24,
-            longitude=76.89,
+            longitude=71.89,
             acceptance_radius_m=120,
         )
         quiet_location = ClassLocation.objects.create(
             name="Точка C",
             address="Адрес C",
             latitude=43.25,
-            longitude=76.90,
+            longitude=71.90,
             acceptance_radius_m=80,
         )
         lesson_time = timezone.now() - timedelta(days=10)
@@ -1525,7 +1528,7 @@ class ClassLocationAdminAttendanceStatsTest(TestCase):
             name="Точка B",
             address="Адрес B",
             latitude=43.2389,
-            longitude=76.8910,
+            longitude=71.8910,
             acceptance_radius_m=250,
         )
         lesson_time = timezone.now() - timedelta(days=10)
@@ -1537,7 +1540,7 @@ class ClassLocationAdminAttendanceStatsTest(TestCase):
             first_in=lesson_time,
             last_out=lesson_time + timedelta(hours=1),
             latitude=43.2389,
-            longitude=76.8901,
+            longitude=71.8901,
             date_at=lesson_time.date(),
         )
         request = self.factory.get(
@@ -1564,14 +1567,14 @@ class ClassLocationAdminAttendanceStatsTest(TestCase):
             name="Точка B",
             address="Адрес B",
             latitude=43.2389,
-            longitude=76.8910,
+            longitude=71.8910,
             acceptance_radius_m=250,
         )
         empty_location = ClassLocation.objects.create(
             name="Альфа",
             address="Адрес C",
             latitude=43.25,
-            longitude=76.90,
+            longitude=71.90,
             acceptance_radius_m=80,
         )
         lesson_time = timezone.make_aware(datetime(2026, 3, 10, 9, 0))
@@ -1583,7 +1586,7 @@ class ClassLocationAdminAttendanceStatsTest(TestCase):
             first_in=lesson_time,
             last_out=lesson_time + timedelta(hours=1),
             latitude=43.2389,
-            longitude=76.8901,
+            longitude=71.8901,
             date_at=lesson_time.date(),
         )
         fixed_now = timezone.make_aware(datetime(2026, 3, 20, 12, 0))
@@ -2017,6 +2020,8 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         longitude: float,
         hour: int,
         minute: int = 0,
+        second: int = 0,
+        tutor_id: int = 1,
     ) -> LessonAttendance:
         first_in = timezone.make_aware(
             datetime(
@@ -2025,12 +2030,13 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
                 date_value.day,
                 hour,
                 minute,
+                second,
             )
         )
         return LessonAttendance.objects.create(
             staff=staff,
             subject_name="Math",
-            tutor_id=1,
+            tutor_id=tutor_id,
             tutor="Tutor",
             first_in=first_in,
             last_out=first_in + timedelta(hours=1),
@@ -2066,7 +2072,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
                     staff,
                     date(2026, 3, day),
                     latitude=43.2400000 + index * 0.00002 + day * 0.0000013,
-                    longitude=76.9100000 + index * 0.00002 + day * 0.0000017,
+                    longitude=71.9100000 + index * 0.00002 + day * 0.0000017,
                     hour=9,
                 )
 
@@ -2080,7 +2086,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         staff = self._create_staff("6301", department)
         lessons = [
             self._create_lesson(
-                staff, date(2026, 3, day), latitude=43.2095390, longitude=76.8988520, hour=9
+                staff, date(2026, 3, day), latitude=43.2095390, longitude=71.8988520, hour=9
             )
             for day in (16, 17, 18)
         ]
@@ -2110,7 +2116,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
                 staff,
                 date(2026, 3, 16 + index),
                 latitude=43.2700000 + index * 0.0000010,
-                longitude=76.9500000 + index * 0.0000010,
+                longitude=71.9500000 + index * 0.0000010,
                 hour=8,
             )
 
@@ -2123,7 +2129,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
             name="Clinic",
             address="Clinic street 1",
             latitude=43.2712000,
-            longitude=76.9512000,
+            longitude=71.9512000,
             acceptance_radius_m=100,
         )
         repeater = self._create_staff("3101", department)
@@ -2131,25 +2137,25 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         accomplice = self._create_staff("3103", other_department)
         lessons = {
             day: self._create_lesson(
-                repeater, date(2026, 3, day), latitude=43.2712345, longitude=76.9512345, hour=8
+                repeater, date(2026, 3, day), latitude=43.2712345, longitude=71.9512345, hour=8
             )
             for day in (20, 23, 25)
         }
         other_point = self._create_lesson(
-            repeater, date(2026, 3, 23), latitude=43.2712399, longitude=76.9512399, hour=11
+            repeater, date(2026, 3, 23), latitude=43.2712399, longitude=71.9512399, hour=11
         )
         self._create_lesson(
-            repeater, date(2026, 3, 24), latitude=43.2712401, longitude=76.9512401, hour=8
+            repeater, date(2026, 3, 24), latitude=43.2712401, longitude=71.9512401, hour=8
         )
         for day in (20, 23):
             self._create_lesson(
-                twice, date(2026, 3, day), latitude=43.2812345, longitude=76.9612345, hour=8
+                twice, date(2026, 3, day), latitude=43.2812345, longitude=71.9612345, hour=8
             )
         self._create_lesson(
-            twice, date(2026, 3, 25), latitude=43.2812346, longitude=76.9612345, hour=8
+            twice, date(2026, 3, 25), latitude=43.2812346, longitude=71.9612345, hour=8
         )
         self._create_lesson(
-            accomplice, date(2026, 3, 21), latitude=43.2712345, longitude=76.9512345, hour=8
+            accomplice, date(2026, 3, 21), latitude=43.2712345, longitude=71.9512345, hour=8
         )
 
         response = self._get(department)
@@ -2161,7 +2167,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         self.assertEqual((user["activeDays"], user["repeatDays"], user["repeatPct"]), (4, 3, 75.0))
         self.assertEqual(len(user["evidence"]), 1)
         evidence = user["evidence"][0]
-        self.assertEqual((evidence["lat"], evidence["lon"]), (43.2712345, 76.9512345))
+        self.assertEqual((evidence["lat"], evidence["lon"]), (43.2712345, 71.9512345))
         self.assertEqual(evidence["dates"], ["2026-03-20", "2026-03-23", "2026-03-25"])
         self.assertEqual(evidence["locationName"], "Clinic")
         self.assertEqual(evidence["locationRadiusM"], 100)
@@ -2181,15 +2187,283 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         self.assertIn("exact_repeat", response.data["reasonLegend"])
         self.assertEqual(set(response.data["datesByDate"]["2026-03-23"]["usersByPin"]), {"3101"})
 
+    def test_point_rounded_to_six_decimals_is_the_same_point(self):
+        department = self._create_department("D-ROUNDED")
+        other_department = self._create_department("D-ROUNDED-OTHER")
+        full = self._create_staff("3201", department)
+        rounded = self._create_staff("3202", department)
+        neighbour = self._create_staff("3203", other_department)
+        coarse = self._create_staff("3204", other_department)
+        for day in (16, 17, 18):
+            self._create_lesson(
+                full, date(2026, 3, day), latitude=43.2327417, longitude=71.9092366, hour=8
+            )
+        rounded_lessons = [
+            self._create_lesson(
+                rounded, date(2026, 3, day), latitude=43.232742, longitude=71.909237, hour=8
+            )
+            for day in (19, 20, 23)
+        ]
+        self._create_lesson(
+            neighbour, date(2026, 3, 16), latitude=43.2327426, longitude=71.9092366, hour=8
+        )
+        self._create_lesson(
+            coarse, date(2026, 3, 17), latitude=43.23274, longitude=71.90924, hour=8
+        )
+
+        users = self._get(department).data["usersByPin"]
+
+        self.assertEqual(set(users), {"3201", "3202"})
+        self.assertEqual(
+            users["3201"]["evidence"][0]["sharedWith"],
+            [{"pin": "3202", "fio": "Surname3202 Name3202", "days": 3}],
+        )
+        evidence = users["3202"]["evidence"][0]
+        self.assertEqual(
+            (evidence["lat"], evidence["lon"], evidence["days"]), (43.2327417, 71.9092366, 3)
+        )
+        self.assertEqual(
+            evidence["sharedWith"],
+            [{"pin": "3201", "fio": "Surname3201 Name3201", "days": 3}],
+        )
+        mark = users["3202"]["datesByDate"]["2026-03-19"]["marks"][0]
+        self.assertEqual(
+            (mark["id"], mark["lat"], mark["repeated"]), (rounded_lessons[0].id, 43.232742, True)
+        )
+
+    def test_sequential_chain_flags_students_without_repeat(self):
+        department = self._create_department("D-CHAIN")
+        people = [self._create_staff(str(3300 + index), department) for index in range(3)]
+        day = date(2026, 3, 17)
+        lessons = [
+            self._create_lesson(
+                person,
+                day,
+                latitude=43.2238235,
+                longitude=71.7840958,
+                hour=9,
+                minute=minute,
+                tutor_id=7,
+            )
+            for person, minute in zip(people, (0, 3, 7))
+        ]
+        self._create_lesson(
+            people[0], date(2026, 3, 18), latitude=43.25, longitude=71.95, hour=9, tutor_id=7
+        )
+        classmate = self._create_lesson(
+            self._create_staff("3303", department),
+            day,
+            latitude=43.25,
+            longitude=71.95,
+            hour=11,
+            tutor_id=7,
+        )
+        stranger = self._create_lesson(
+            self._create_staff("3304", self._create_department("D-OTHER-GROUP")),
+            day,
+            latitude=43.26,
+            longitude=71.96,
+            hour=13,
+            tutor_id=7,
+        )
+        self.assertTrue(rebuild_shared_point_chains(day))
+
+        users = self._get(department).data["usersByPin"]
+
+        self.assertEqual(set(users), {"3300", "3301", "3302"})
+        user = users["3300"]
+        self.assertEqual(
+            (user["highestSeverity"], user["chainDays"], user["repeatDays"], user["evidence"]),
+            ("critical", 1, 0, []),
+        )
+        chain = user["chains"][0]
+        self.assertEqual((chain["peopleCount"], chain["severity"]), (3, "critical"))
+        self.assertEqual(chain["members"][0]["group"], "Test Group")
+        self.assertLessEqual(
+            {"locationAddress", "locationLat", "locationLon", "locationRadiusM", "distanceM"},
+            set(chain),
+        )
+        lesson = {mark["attendanceId"]: mark for mark in chain["lessonMarks"]}
+        member_marks = [lesson[member["attendanceId"]] for member in chain["members"]]
+        self.assertEqual({(m["samePoint"], m["distanceM"]) for m in member_marks}, {(True, 0.0)})
+        self.assertIn(classmate.id, lesson)
+        self.assertNotIn(stranger.id, lesson)
+        self.assertEqual(
+            [(m["pin"], m["gapSeconds"], m["isSelf"]) for m in chain["members"]],
+            [("3300", None, True), ("3301", 180, False), ("3302", 240, False)],
+        )
+        day_entry = user["datesByDate"]["2026-03-17"]
+        self.assertEqual(day_entry["reason"], ["shared_point_day"])
+        self.assertEqual(day_entry["chainIds"], [chain["id"]])
+        self.assertEqual(
+            [(mark["id"], mark["chained"]) for mark in day_entry["marks"]], [(lessons[0].id, True)]
+        )
+        self.assertEqual(sorted(user["datesByDate"]), ["2026-03-17"])
+
+    def test_simultaneous_marks_are_stored_but_not_flagged(self):
+        department = self._create_department("D-TOGETHER")
+        first = self._create_staff("3401", department)
+        second = self._create_staff("3402", department)
+        day = date(2026, 3, 17)
+        self._create_lesson(first, day, latitude=43.2103, longitude=71.9494, hour=9)
+        self._create_lesson(second, day, latitude=43.2103, longitude=71.9494, hour=9, second=10)
+
+        rebuild_shared_point_chains(day)
+
+        chain = SharedPointChain.objects.get()
+        self.assertFalse(chain.sequential)
+        self.assertEqual(chain.min_gap_seconds, 10)
+        self.assertTrue(all(mark.simultaneous for mark in chain.marks.all()))
+        self.assertEqual(self._get(department).data["usersByPin"], {})
+
+    def test_one_close_pair_does_not_hide_the_rest_of_the_chain(self):
+        department = self._create_department("D-MIXED")
+        people = [self._create_staff(str(3500 + index), department) for index in range(4)]
+        day = date(2026, 3, 17)
+        for person, (minute, second) in zip(people, ((0, 0), (0, 5), (4, 0), (9, 0))):
+            self._create_lesson(
+                person,
+                day,
+                latitude=43.2238235,
+                longitude=71.7840958,
+                hour=9,
+                minute=minute,
+                second=second,
+            )
+
+        rebuild_shared_point_chains(day)
+
+        chain = SharedPointChain.objects.get()
+        self.assertTrue(chain.sequential)
+        self.assertEqual(
+            [mark.simultaneous for mark in chain.marks.all()], [True, True, False, False]
+        )
+        self.assertEqual(set(self._get(department).data["usersByPin"]), {"3502", "3503"})
+
+    def test_marks_within_the_radius_form_one_chain(self):
+        department = self._create_department("D-RADIUS")
+        first = self._create_staff("3901", department)
+        second = self._create_staff("3902", department)
+        far = self._create_staff("3903", department)
+        day = date(2026, 3, 17)
+        self._create_lesson(first, day, hour=9, latitude=43.2103386, longitude=71.9496918)
+        self._create_lesson(
+            second, day, hour=9, minute=5, latitude=43.2103436, longitude=71.9496968
+        )
+        self._create_lesson(far, day, hour=9, minute=8, latitude=43.2103686, longitude=71.9496918)
+
+        rebuild_shared_point_chains(day)
+
+        chain = SharedPointChain.objects.get()
+        self.assertEqual({mark.staff_id for mark in chain.marks.all()}, {first.id, second.id})
+        lesson = {
+            mark["pin"]: (mark["samePoint"], mark["nearby"])
+            for mark in self._get(department).data["usersByPin"]["3901"]["chains"][0]["lessonMarks"]
+        }
+        self.assertEqual(
+            lesson, {"3901": (True, True), "3902": (False, True), "3903": (False, False)}
+        )
+
+        AttendanceSettings.objects.update_or_create(pk=1, defaults={"shared_point_radius_m": 0})
+        rebuild_shared_point_chains(day)
+        self.assertFalse(SharedPointChain.objects.exists())
+
+    def test_retake_within_a_minute_is_not_a_second_member(self):
+        department = self._create_department("D-RETAKE")
+        first = self._create_staff("3801", department)
+        second = self._create_staff("3802", department)
+        day = date(2026, 3, 17)
+        point = {"latitude": 43.2103386, "longitude": 71.9496918}
+        kept = self._create_lesson(first, day, hour=9, **point)
+        self._create_lesson(first, day, hour=9, second=25, **point)
+        self._create_lesson(first, day, hour=9, second=50, **point)
+        self._create_lesson(second, day, hour=9, minute=6, **point)
+        self._create_lesson(second, day, hour=9, minute=6, second=30, **point)
+
+        rebuild_shared_point_chains(day)
+
+        chain = SharedPointChain.objects.get()
+        self.assertEqual((chain.people_count, chain.marks_count), (2, 2))
+        self.assertEqual(
+            [(mark.attendance_id, mark.gap_seconds) for mark in chain.marks.all()],
+            [(kept.id, None), (chain.marks.last().attendance_id, 360)],
+        )
+
+    def test_long_break_starts_a_new_chain(self):
+        department = self._create_department("D-BREAK")
+        people = [self._create_staff(str(3900 + index), department) for index in range(5)]
+        day = date(2026, 3, 17)
+        point = {"latitude": 43.2431221, "longitude": 71.932869}
+        for person, (hour, minute) in zip(people, ((9, 0), (9, 5), (11, 0), (11, 4), (13, 0))):
+            self._create_lesson(person, day, hour=hour, minute=minute, **point)
+
+        rebuild_shared_point_chains(day)
+
+        self.assertEqual(
+            [
+                (chain.people_count, chain.span_seconds)
+                for chain in SharedPointChain.objects.order_by("signature")
+            ],
+            [(2, 300), (2, 240)],
+        )
+        self.assertEqual(
+            sorted(
+                [mark.staff.pin for mark in chain.marks.select_related("staff")]
+                for chain in SharedPointChain.objects.all()
+            ),
+            [["S3900S", "S3901S"], ["S3902S", "S3903S"]],
+        )
+
+    def test_rebuild_splits_by_lesson_merges_rounding_and_is_idempotent(self):
+        department = self._create_department("D-REBUILD")
+        people = [self._create_staff(str(3600 + index), department) for index in range(3)]
+        day = date(2026, 3, 17)
+        self._create_lesson(
+            people[0], day, latitude=43.2327417, longitude=71.9092366, hour=9, tutor_id=1
+        )
+        moved = self._create_lesson(
+            people[1], day, latitude=43.232742, longitude=71.909237, hour=9, minute=5, tutor_id=1
+        )
+        self._create_lesson(
+            people[2], day, latitude=43.2327417, longitude=71.9092366, hour=9, tutor_id=2
+        )
+
+        self.assertTrue(rebuild_shared_point_chains(day))
+        chain = SharedPointChain.objects.get()
+        self.assertEqual((chain.tutor_id, chain.latitude, chain.people_count), (1, 43.2327417, 2))
+        self.assertFalse(rebuild_shared_point_chains(day))
+
+        LessonAttendance.objects.filter(pk=moved.pk).update(latitude=43.3)
+        self.assertTrue(rebuild_shared_point_chains(day))
+        self.assertFalse(SharedPointChain.objects.exists())
+
+    def test_task_rebuilds_window_and_bumps_epoch(self):
+        department = self._create_department("D-TASK")
+        first = self._create_staff("3701", department)
+        second = self._create_staff("3702", department)
+        for person, minute in ((first, 0), (second, 5)):
+            self._create_lesson(
+                person, date(2026, 3, 17), latitude=43.2, longitude=71.9, hour=9, minute=minute
+            )
+        Cache.delete(lesson_signals.SUSPICIOUS_LOCATION_PATTERNS_EPOCH_CACHE_KEY)
+
+        self.assertEqual(monitoring_tasks.rebuild_shared_point_chains_task(day="2026-03-17"), 1)
+        self.assertIsNotNone(Cache.get(lesson_signals.SUSPICIOUS_LOCATION_PATTERNS_EPOCH_CACHE_KEY))
+        self.assertEqual(monitoring_tasks.rebuild_shared_point_chains_task(day="2026-03-17"), 0)
+        window = monitoring_tasks.shared_point_rebuild_days(date(2026, 12, 3))
+        self.assertEqual(
+            (window[0], window[-1], len(window)), (date(2026, 11, 23), date(2026, 12, 3), 11)
+        )
+
     def test_exact_point_on_most_days_is_critical(self):
         department = self._create_department("D-CRITICAL")
         staff = self._create_staff("3401", department)
         for day in (16, 17, 18, 19, 20):
             self._create_lesson(
-                staff, date(2026, 3, day), latitude=43.2439606, longitude=76.918002, hour=8
+                staff, date(2026, 3, day), latitude=43.2439606, longitude=71.918002, hour=8
             )
         self._create_lesson(
-            staff, date(2026, 3, 23), latitude=43.2439999, longitude=76.918111, hour=8
+            staff, date(2026, 3, 23), latitude=43.2439999, longitude=71.918111, hour=8
         )
 
         user = self._get(department).data["usersByPin"]["3401"]
@@ -2201,7 +2475,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         department = self._create_department("D-SUSPICIOUS-PHOTO")
         staff = self._create_staff("3501", department)
         lessons = [
-            self._create_lesson(staff, date(2026, 3, day), latitude=43.25, longitude=76.93, hour=8)
+            self._create_lesson(staff, date(2026, 3, day), latitude=43.25, longitude=71.93, hour=8)
             for day in (16, 17, 18)
         ]
         LessonAttendance.objects.filter(pk=lessons[0].pk).update(
@@ -2218,7 +2492,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         staff = self._create_staff("3201", department)
         for day in (20, 23, 25):
             lesson = self._create_lesson(
-                staff, date(2026, 3, day), latitude=43.2712345, longitude=76.9512345, hour=8
+                staff, date(2026, 3, day), latitude=43.2712345, longitude=71.9512345, hour=8
             )
             LessonAttendance.objects.filter(pk=lesson.pk).update(staff_image_path="")
 
@@ -2228,22 +2502,22 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         department = self._create_department("D-EPOCH-LESSON")
         staff = self._create_staff("4001", department)
         for day in (16, 17):
-            self._create_lesson(staff, date(2026, 3, day), latitude=43.28, longitude=76.96, hour=8)
+            self._create_lesson(staff, date(2026, 3, day), latitude=43.28, longitude=71.96, hour=8)
         self.assertEqual(self._get(department).data["usersByPin"], {})
 
         with self.captureOnCommitCallbacks(execute=True):
-            self._create_lesson(staff, date(2026, 3, 18), latitude=43.28, longitude=76.96, hour=8)
+            self._create_lesson(staff, date(2026, 3, 18), latitude=43.28, longitude=71.96, hour=8)
 
         self.assertEqual(self._get(department).data["summary"]["staffFlagged"], 1)
 
     def test_class_location_change_busts_cached_response(self):
         department = self._create_department("D-EPOCH-LOCATION")
         ClassLocation.objects.create(
-            name="Far Campus", address="Far", latitude=43.2, longitude=76.8, acceptance_radius_m=120
+            name="Far Campus", address="Far", latitude=43.2, longitude=71.8, acceptance_radius_m=120
         )
         staff = self._create_staff("5001", department)
         for day in (16, 17, 18):
-            self._create_lesson(staff, date(2026, 3, day), latitude=43.29, longitude=76.97, hour=8)
+            self._create_lesson(staff, date(2026, 3, day), latitude=43.29, longitude=71.97, hour=8)
         first = self._get(department).data["usersByPin"]["5001"]
         self.assertFalse(first["evidence"][0]["insideKnownLocation"])
 
@@ -2251,7 +2525,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
             name="Now Known",
             address="Near",
             latitude=43.29,
-            longitude=76.97,
+            longitude=71.97,
             acceptance_radius_m=200,
         )
 
@@ -2282,7 +2556,7 @@ class AttendanceMediaAccessTest(APITestCase):
             first_in=first_in,
             last_out=first_in + timedelta(hours=1),
             latitude=43.27,
-            longitude=76.95,
+            longitude=71.95,
             date_at=date(2026, 3, 20),
             staff_image_path=str(self.photo),
         )
@@ -2390,13 +2664,13 @@ class AttendanceMediaAccessTest(APITestCase):
 
 
 @override_settings(
-    ATTENDANCE_EXIT_DEVICE_SNS=frozenset({"QJT3244400440", "CORL223060005", "CN3R230260001"}),
-    ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS=frozenset({"QJT3244400440"}),
+    ATTENDANCE_EXIT_DEVICE_SNS=frozenset({"DEV-EXIT-AMB", "DEV-EXIT-02", "DEV-GATE-01"}),
+    ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS=frozenset({"DEV-EXIT-AMB"}),
     ATTENDANCE_REENTRY_DEVICE_SNS=frozenset(
-        {"COVS222560013", "CN3R230260010", "CN3R230260002", "CN3R230260003"}
+        {"DEV-REENTRY-01", "DEV-GATE-10", "DEV-GATE-02", "DEV-GATE-03"}
     ),
     ATTENDANCE_TURNSTILE_DEVICE_SNS=frozenset(
-        {"CN3R230260010", "CN3R230260002", "CN3R230260003", "CN3R230260001", "CORL223060005"}
+        {"DEV-GATE-10", "DEV-GATE-02", "DEV-GATE-03", "DEV-GATE-01", "DEV-EXIT-02"}
     ),
     ATTENDANCE_AMBIGUOUS_EXIT_GRACE_MINUTES=45,
 )
@@ -2421,12 +2695,12 @@ class AttendanceFetcherExitResolutionTest(TestCase):
     def test_qjt_with_reentry_in_10_minutes_is_bridge_transfer(self):
         day = compute_day(
             [
-                self._event(9, 0, "CN3R230260010", "Главный вход"),
-                self._event(12, 0, "QJT3244400440", "Переход в пристройку"),
-                self._event(12, 10, "COVS222560013", "Мост из пристройки"),
+                self._event(9, 0, "DEV-GATE-10", "Главный вход"),
+                self._event(12, 0, "DEV-EXIT-AMB", "Переход в пристройку"),
+                self._event(12, 10, "DEV-REENTRY-01", "Мост из пристройки"),
             ]
         )
-        qjt = self._item(day, "QJT3244400440")
+        qjt = self._item(day, "DEV-EXIT-AMB")
         self.assertEqual(qjt.get("exit_resolution"), "bridge_transfer")
         self.assertEqual(qjt.get("exit_candidate"), "1")
         self.assertNotIn("is_exit", qjt)
@@ -2442,11 +2716,11 @@ class AttendanceFetcherExitResolutionTest(TestCase):
     def test_qjt_without_reentry_in_45_minutes_is_exit(self):
         day = compute_day(
             [
-                self._event(9, 0, "CN3R230260010", "Главный вход"),
-                self._event(12, 0, "QJT3244400440", "Переход в пристройку"),
+                self._event(9, 0, "DEV-GATE-10", "Главный вход"),
+                self._event(12, 0, "DEV-EXIT-AMB", "Переход в пристройку"),
             ]
         )
-        self.assertEqual(self._item(day, "QJT3244400440").get("is_exit"), "1")
+        self.assertEqual(self._item(day, "DEV-EXIT-AMB").get("is_exit"), "1")
         self.assertEqual(day.variants["all"]["effective_work_seconds"], 3 * 3600)
         self.assertEqual(len(day.variants["all"]["effective_work_intervals"]), 1)
         self.assertEqual(day.stats["ambiguous_resolved_as_exit"], 1)
@@ -2454,28 +2728,28 @@ class AttendanceFetcherExitResolutionTest(TestCase):
     def test_qjt_with_reentry_after_50_minutes_is_exit(self):
         day = compute_day(
             [
-                self._event(9, 0, "CN3R230260010", "Главный вход"),
-                self._event(12, 0, "QJT3244400440", "Переход в пристройку"),
-                self._event(12, 50, "COVS222560013", "Мост из пристройки"),
+                self._event(9, 0, "DEV-GATE-10", "Главный вход"),
+                self._event(12, 0, "DEV-EXIT-AMB", "Переход в пристройку"),
+                self._event(12, 50, "DEV-REENTRY-01", "Мост из пристройки"),
             ]
         )
-        self.assertEqual(self._item(day, "QJT3244400440").get("is_exit"), "1")
+        self.assertEqual(self._item(day, "DEV-EXIT-AMB").get("is_exit"), "1")
         self.assertEqual(day.stats["ambiguous_resolved_as_transfer"], 0)
 
     def test_regular_exit_device_still_works_as_exit(self):
         day = compute_day(
             [
-                self._event(9, 0, "CN3R230260010", "Главный вход"),
-                self._event(18, 0, "CORL223060005", "Выход турникет"),
+                self._event(9, 0, "DEV-GATE-10", "Главный вход"),
+                self._event(18, 0, "DEV-EXIT-02", "Выход турникет"),
             ]
         )
-        item = self._item(day, "CORL223060005")
+        item = self._item(day, "DEV-EXIT-02")
         self.assertEqual(item.get("is_exit"), "1")
         self.assertEqual(item.get("exit_candidate"), "1")
 
     def test_first_event_on_exit_device_is_not_exit(self):
-        day = compute_day([self._event(9, 0, "QJT3244400440", "Переход в пристройку")])
-        item = self._item(day, "QJT3244400440")
+        day = compute_day([self._event(9, 0, "DEV-EXIT-AMB", "Переход в пристройку")])
+        item = self._item(day, "DEV-EXIT-AMB")
         self.assertNotIn("is_exit", item)
         self.assertNotIn("exit_candidate", item)
         self.assertEqual(day.stats["ambiguous_exit_candidates"], 0)
@@ -2483,12 +2757,12 @@ class AttendanceFetcherExitResolutionTest(TestCase):
     def test_mixed_intervals_total_seconds_is_merged_correctly(self):
         day = compute_day(
             [
-                self._event(9, 0, "CN3R230260010", "Главный вход"),
-                self._event(12, 0, "QJT3244400440", "Переход в пристройку"),
-                self._event(12, 10, "COVS222560013", "Мост из пристройки"),
-                self._event(13, 0, "CORL223060005", "Выход турникет"),
-                self._event(14, 0, "CN3R230260003", "Главный вход"),
-                self._event(18, 0, "QJT3244400440", "Переход в пристройку"),
+                self._event(9, 0, "DEV-GATE-10", "Главный вход"),
+                self._event(12, 0, "DEV-EXIT-AMB", "Переход в пристройку"),
+                self._event(12, 10, "DEV-REENTRY-01", "Мост из пристройки"),
+                self._event(13, 0, "DEV-EXIT-02", "Выход турникет"),
+                self._event(14, 0, "DEV-GATE-03", "Главный вход"),
+                self._event(18, 0, "DEV-EXIT-AMB", "Переход в пристройку"),
             ]
         )
         self.assertEqual(day.variants["all"]["effective_work_seconds"], 8 * 3600)
@@ -2497,10 +2771,10 @@ class AttendanceFetcherExitResolutionTest(TestCase):
     def test_qjt_followed_by_hard_exit_is_bridge_transfer_and_last_out(self):
         day = compute_day(
             [
-                self._event(7, 5, "CN3R230260010", "АБЫЛАЙХАНА"),
+                self._event(7, 5, "DEV-GATE-10", "БОКОВОЙ ВХОД"),
                 self._event(15, 42, "CJKT220360027", "лифт4"),
-                self._event(15, 43, "QJT3244400440", "ЦОС"),
-                self._event(17, 7, "CN3R230260001", "АБЫЛАЙХАНА"),
+                self._event(15, 43, "DEV-EXIT-AMB", "ЦОС"),
+                self._event(17, 7, "DEV-GATE-01", "БОКОВОЙ ВХОД"),
             ]
         )
         for mode in ("all", "turnstile"):
@@ -2508,14 +2782,14 @@ class AttendanceFetcherExitResolutionTest(TestCase):
             self.assertEqual(self._hhmm(report["first_in"]), "07:05", mode)
             self.assertEqual(self._hhmm(report["last_out"]), "17:07", mode)
             self.assertEqual(report["effective_work_seconds"], 10 * 3600 + 2 * 60, mode)
-        self.assertEqual(self._item(day, "QJT3244400440").get("exit_resolution"), "bridge_transfer")
+        self.assertEqual(self._item(day, "DEV-EXIT-AMB").get("exit_resolution"), "bridge_transfer")
 
     def test_exit_after_closed_interval_still_moves_last_out(self):
         day = compute_day(
             [
-                self._event(9, 0, "CN3R230260010", "Главный вход"),
-                self._event(13, 0, "CORL223060005", "Выход турникет"),
-                self._event(13, 5, "CORL223060005", "Выход турникет"),
+                self._event(9, 0, "DEV-GATE-10", "Главный вход"),
+                self._event(13, 0, "DEV-EXIT-02", "Выход турникет"),
+                self._event(13, 5, "DEV-EXIT-02", "Выход турникет"),
             ]
         )
         self.assertEqual(self._hhmm(day.variants["all"]["last_out"]), "13:05")
@@ -2525,8 +2799,8 @@ class AttendanceFetcherExitResolutionTest(TestCase):
         day = compute_day(
             [
                 self._event(8, 30, "CJKT220360027", "лифт4"),
-                self._event(9, 0, "CN3R230260002", "АБЫЛАЙХАНА"),
-                self._event(18, 0, "CN3R230260001", "АБЫЛАЙХАНА"),
+                self._event(9, 0, "DEV-GATE-02", "БОКОВОЙ ВХОД"),
+                self._event(18, 0, "DEV-GATE-01", "БОКОВОЙ ВХОД"),
                 self._event(19, 30, "CJKT220360027", "лифт4"),
             ]
         )
@@ -2536,13 +2810,13 @@ class AttendanceFetcherExitResolutionTest(TestCase):
         self.assertEqual(self._hhmm(turnstile["first_in"]), "09:00")
         self.assertEqual(self._hhmm(turnstile["last_out"]), "18:00")
         self.assertEqual(turnstile["effective_work_seconds"], 9 * 3600)
-        self.assertEqual(turnstile["area_name_out"], "АБЫЛАЙХАНА")
+        self.assertEqual(turnstile["area_name_out"], "БОКОВОЙ ВХОД")
         self.assertEqual(len(day.area_sequence or []), 4)
 
     def test_turnstile_mode_without_turnstile_is_absent(self):
         day = compute_day(
             [
-                self._event(9, 0, "COVS222560013", "ЦОС"),
+                self._event(9, 0, "DEV-REENTRY-01", "ЦОС"),
                 self._event(18, 0, "CJKT220360027", "лифт4"),
             ]
         )
@@ -2555,10 +2829,10 @@ class AttendanceFetcherExitResolutionTest(TestCase):
     def test_repeat_tap_on_same_turnstile_is_not_an_exit(self):
         day = compute_day(
             [
-                self._event(7, 5, "CN3R230260001", "АБЫЛАЙХАНА"),
-                self._event(7, 6, "CN3R230260001", "АБЫЛАЙХАНА"),
+                self._event(7, 5, "DEV-GATE-01", "БОКОВОЙ ВХОД"),
+                self._event(7, 6, "DEV-GATE-01", "БОКОВОЙ ВХОД"),
                 self._event(9, 31, "CJKT214260032", "лифт2"),
-                self._event(18, 15, "CN3R230260001", "АБЫЛАЙХАНА"),
+                self._event(18, 15, "DEV-GATE-01", "БОКОВОЙ ВХОД"),
             ]
         )
         turnstile = day.variants["turnstile"]
@@ -2571,9 +2845,9 @@ class AttendanceFetcherExitResolutionTest(TestCase):
     def test_repeat_exit_tap_keeps_exit_flag_in_history(self):
         day = compute_day(
             [
-                self._event(9, 0, "CN3R230260002", "АБЫЛАЙХАНА"),
-                self._event(18, 15, "CN3R230260001", "АБЫЛАЙХАНА"),
-                self._event(18, 15, "CN3R230260001", "АБЫЛАЙХАНА"),
+                self._event(9, 0, "DEV-GATE-02", "БОКОВОЙ ВХОД"),
+                self._event(18, 15, "DEV-GATE-01", "БОКОВОЙ ВХОД"),
+                self._event(18, 15, "DEV-GATE-01", "БОКОВОЙ ВХОД"),
             ]
         )
         self.assertEqual([i.get("is_exit") for i in day.area_sequence or []], [None, "1", "1"])
@@ -2581,8 +2855,8 @@ class AttendanceFetcherExitResolutionTest(TestCase):
     def test_single_turnstile_exit_is_departure_only(self):
         day = compute_day(
             [
-                self._event(9, 52, "COVS222560013", "ЦОС"),
-                self._event(16, 51, "CN3R230260001", "АБЫЛАЙХАНА"),
+                self._event(9, 52, "DEV-REENTRY-01", "ЦОС"),
+                self._event(16, 51, "DEV-GATE-01", "БОКОВОЙ ВХОД"),
             ]
         )
         turnstile = day.variants["turnstile"]
@@ -2593,8 +2867,8 @@ class AttendanceFetcherExitResolutionTest(TestCase):
     def test_single_turnstile_entry_is_arrival_only(self):
         day = compute_day(
             [
-                self._event(9, 0, "CN3R230260002", "АБЫЛАЙХАНА"),
-                self._event(18, 0, "QJT3244400440", "ЦОС"),
+                self._event(9, 0, "DEV-GATE-02", "БОКОВОЙ ВХОД"),
+                self._event(18, 0, "DEV-EXIT-AMB", "ЦОС"),
             ]
         )
         turnstile = day.variants["turnstile"]
@@ -2602,7 +2876,7 @@ class AttendanceFetcherExitResolutionTest(TestCase):
         self.assertIsNone(turnstile["last_out"])
 
     def test_unparseable_events_are_counted_and_skipped(self):
-        day = compute_day([{"eventTime": "bad"}, self._event(9, 0, "CN3R230260010", "Вход")])
+        day = compute_day([{"eventTime": "bad"}, self._event(9, 0, "DEV-GATE-10", "Вход")])
         self.assertEqual(day.parse_errors, 1)
         self.assertEqual(self._hhmm(day.variants["all"]["first_in"]), "09:00")
 
@@ -2632,13 +2906,13 @@ class LessonAttendanceCreateThenPutPhotoTest(APITestCase):
     Для теста берём существующие данные БД:
     - первый активный staff-пользователь;
     - первый активный APIKey;
-    - Staff с pin=T861T и его фото.
+    - Staff с pin=T9001T и его фото.
     Запуск одного теста: ...LessonAttendanceCreateThenPutPhotoTest.test_create_then_put_photo_base64
     или ...LessonAttendanceCreateThenPutPhotoTest.test_create_then_put_photo_file
     """
 
     LAT = 43.26498756460276
-    LON = 76.93992733955383
+    LON = 71.93992733955383
 
     def setUp(self):
         self.user = User.objects.filter(is_staff=True, is_active=True).order_by("id").first()
@@ -2659,10 +2933,10 @@ class LessonAttendanceCreateThenPutPhotoTest(APITestCase):
                 key_name="Lesson Photo Test Key",
                 created_by=self.user,
             )
-        staff = Staff.objects.filter(pin__iexact="T861T").first()
+        staff = Staff.objects.filter(pin__iexact="T9001T").first()
         if staff is None:
             staff = Staff.objects.create(
-                pin="T861T",
+                pin="T9001T",
                 name="Matrix",
                 surname="Student",
             )
@@ -3079,7 +3353,7 @@ class LessonAttendancePhotoVerdictApiTest(APITestCase):
             first_in=event_dt,
             last_out=event_dt + timedelta(hours=1),
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             date_at=event_dt.date(),
             staff_image_path="/tmp/photo.jpg",
             photo_spoof_status=LessonAttendance.PHOTO_SPOOF_STATUS_SUSPICIOUS,
@@ -3128,7 +3402,7 @@ class LessonAttendancePhotoVerdictApiTest(APITestCase):
             first_in=first_in + timedelta(hours=2),
             last_out=last_out + timedelta(hours=2),
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             date_at=self.lesson.date_at,
             staff_image_path="/tmp/photo-review-clean.jpg",
             photo_spoof_status=LessonAttendance.PHOTO_SPOOF_STATUS_REVIEW,
@@ -3142,7 +3416,7 @@ class LessonAttendancePhotoVerdictApiTest(APITestCase):
             first_in=first_in + timedelta(hours=4),
             last_out=last_out + timedelta(hours=4),
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             date_at=self.lesson.date_at,
             staff_image_path="/tmp/photo-review-open.jpg",
             photo_spoof_status=LessonAttendance.PHOTO_SPOOF_STATUS_REVIEW,
@@ -3155,7 +3429,7 @@ class LessonAttendancePhotoVerdictApiTest(APITestCase):
             first_in=first_in + timedelta(hours=6),
             last_out=last_out + timedelta(hours=6),
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             date_at=self.lesson.date_at,
             staff_image_path="/tmp/photo-review-manual-suspicious.jpg",
             photo_spoof_status=LessonAttendance.PHOTO_SPOOF_STATUS_REVIEW,
@@ -3219,7 +3493,7 @@ class LessonAttendancePhotoPadHourlyTaskTest(TestCase):
             tutor="Tutor",
             first_in=self.now,
             latitude=43.238949,
-            longitude=76.889709,
+            longitude=71.889709,
             date_at=date_at or timezone.localdate(),
             staff_image_path=image_path,
             photo_spoof_status=auto_status,
@@ -3614,7 +3888,7 @@ class LessonAttendanceImmediatePadEnqueueTest(TestCase):
                 tutor="Tutor",
                 first_in=self.now,
                 latitude=43.238949,
-                longitude=76.889709,
+                longitude=71.889709,
                 date_at=timezone.localdate(),
                 staff_image_path="/tmp/immediate-pad-create.jpg",
             )
@@ -3879,6 +4153,13 @@ class CeleryBeatScheduleTest(SimpleTestCase):
         self.assertEqual(project_settings.BACKUP_DB_WEEKLY_DAY_OF_WEEK, "0")
         self.assertEqual(project_settings.BACKUP_DB_WEEKLY_HOUR, 23)
         self.assertEqual(project_settings.BACKUP_DB_WEEKLY_MINUTE, 30)
+        self.assertEqual(
+            schedule["rebuild-shared-point-chains-every-5-minutes"],
+            {
+                "task": "monitoring_app.tasks.rebuild_shared_point_chains_task",
+                "schedule": crontab(minute="*/5"),
+            },
+        )
 
 
 class LessonAttendanceMediaAccessTest(SimpleTestCase):
@@ -3906,7 +4187,7 @@ class LessonAttendanceMediaAccessTest(SimpleTestCase):
             first_in=now_dt,
             last_out=now_dt + timedelta(hours=1),
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             date_at=now_dt.date(),
             staff_image_path=image_path,
         )
@@ -3958,7 +4239,7 @@ class SignedAttendanceWriteApiTest(APITestCase):
             name="Test Location",
             address="Test Address",
             latitude=43.2389,
-            longitude=76.8897,
+            longitude=71.8897,
             acceptance_radius_m=50,
         )
 
@@ -4275,7 +4556,6 @@ class StaffSyncArchiveTest(TestCase):
         self.assertEqual(StaffAttendance.objects.filter(staff=kept).count(), 1)
 
 
-@override_settings(STAFF_SYNC_API_KEY_NAMES=("commander-staff-sync",))
 class StaffSyncApiTest(APITestCase):
     def setUp(self):
         self.allowed = APIKey.objects.create(key_name="commander-staff-sync", key="allowed-key")

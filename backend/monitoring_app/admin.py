@@ -1545,7 +1545,7 @@ class CachedCountQuerySet:
 
 @admin.register(AttendanceSettings, site=admin_site)
 class AttendanceSettingsAdmin(UnfoldModelAdmin):
-    list_display = ("__str__", "turnstile_only")
+    list_display = ("__str__", "turnstile_only", "shared_point_radius_m")
 
     def has_add_permission(self, request):
         return not AttendanceSettings.objects.exists()

@@ -719,6 +719,18 @@ class AttendanceSettings(models.Model):
         ),
     )
 
+    shared_point_radius_m = models.FloatField(
+        default=1.0,
+        validators=[MinValueValidator(0), MaxValueValidator(50)],
+        verbose_name="Радиус «одной точки», м",
+        help_text=(
+            "Отметки разных студентов одного занятия ближе этого расстояния считаются одной "
+            "точкой (цепочка «по очереди с одного телефона»). 0 — только полное совпадение "
+            "координат. Последние две недели пересчитаются сами за 5 минут, более ранние — "
+            "командой rebuild_shared_point_chains --date-from ГГГГ-ММ-ДД."
+        ),
+    )
+
     def save(self, *args, **kwargs):
         self.pk = 1
         super().save(*args, **kwargs)
@@ -1206,6 +1218,62 @@ class LessonAttendanceCaptureMeta(models.Model):
         ]
         verbose_name = "Метаданные отметки"
         verbose_name_plural = "Метаданные отметок"
+
+
+class SharedPointChain(models.Model):
+    if TYPE_CHECKING:
+        id: int
+
+    date_at = models.DateField("День", db_index=True)
+    tutor_id = models.IntegerField("Id преподавателя")
+    signature = models.CharField("Точка", max_length=32)
+    latitude = models.FloatField("Широта")
+    longitude = models.FloatField("Долгота")
+    people_count = models.PositiveSmallIntegerField("Студентов")
+    marks_count = models.PositiveSmallIntegerField("Отметок")
+    sequential = models.BooleanField("Отметки по очереди", default=False)
+    min_gap_seconds = models.PositiveIntegerField(
+        "Наименьший промежуток между разными людьми, с", null=True, blank=True
+    )
+    span_seconds = models.PositiveIntegerField("От первой до последней отметки, с", default=0)
+    updated_at = models.DateTimeField("Пересчитано", auto_now=True)
+
+    class Meta:
+        constraints = [
+            models.UniqueConstraint(
+                fields=["date_at", "tutor_id", "signature"], name="shared_point_chain_unique"
+            )
+        ]
+        verbose_name = "Одна точка у разных людей"
+        verbose_name_plural = "Одна точка у разных людей"
+
+
+class SharedPointChainMark(models.Model):
+    if TYPE_CHECKING:
+        chain_id: int
+        attendance_id: int
+        staff_id: int
+
+    chain = models.ForeignKey(
+        SharedPointChain, on_delete=models.CASCADE, related_name="marks", verbose_name="Цепочка"
+    )
+    attendance = models.OneToOneField(
+        LessonAttendance,
+        on_delete=models.CASCADE,
+        related_name="shared_point_mark",
+        verbose_name="Отметка",
+    )
+    staff = models.ForeignKey(
+        Staff, on_delete=models.CASCADE, related_name="shared_point_marks", verbose_name="Студент"
+    )
+    order = models.PositiveSmallIntegerField("Порядок")
+    gap_seconds = models.PositiveIntegerField("После предыдущей отметки, с", null=True, blank=True)
+    simultaneous = models.BooleanField("Рядом отметка другого человека", default=False)
+
+    class Meta:
+        ordering = ["chain_id", "order"]
+        verbose_name = "Отметка в цепочке"
+        verbose_name_plural = "Отметки в цепочках"
 
 
 class ClassLocation(models.Model, GeoItem):

@@ -966,6 +966,10 @@ def build_celery_beat_schedule(debug: bool) -> dict[str, dict[str, object]]:
             "task": "monitoring_app.tasks.update_lesson_attendance_last_out",
             "schedule": crontab(minute="*/5"),
         },
+        "rebuild-shared-point-chains-every-5-minutes": {
+            "task": "monitoring_app.tasks.rebuild_shared_point_chains_task",
+            "schedule": crontab(minute="*/5"),
+        },
         "warmup-cache-every-hour": {
             "task": "monitoring_app.tasks.warmup_cache_task",
             "schedule": crontab(minute="0"),

@@ -17,6 +17,7 @@ from monitoring_app.capture_meta import capture_meta_fields, order_signals, rela
 from monitoring_app.photo_ws_broadcast import (
     broadcast_lesson_attendance_photo_meta_updates,
 )
+from monitoring_app.shared_points import broadcast_chains_changed, rebuild_shared_point_chains
 
 logger = logging.getLogger(__name__)
 DEPARTMENT_CONFIRMATION_EPOCH_CACHE_KEY = "department_confirmation_epoch_hour"
@@ -475,6 +476,27 @@ def _calculate_lesson_auto_last_out(
         end_of_lesson_day if target_time > end_of_lesson_day else target_time,
         auto_close_minutes,
     )
+
+
+def shared_point_rebuild_days(today: datetime.date) -> list[datetime.date]:
+    start = today - datetime.timedelta(days=today.weekday() + 7)
+    return [start + datetime.timedelta(days=offset) for offset in range((today - start).days + 1)]
+
+
+@shared_task(name="monitoring_app.tasks.rebuild_shared_point_chains_task")
+def rebuild_shared_point_chains_task(day: Optional[str] = None) -> int:
+    from monitoring_app.signals import bump_suspicious_location_patterns_epoch
+
+    days = (
+        [datetime.date.fromisoformat(day)]
+        if day
+        else shared_point_rebuild_days(timezone.localdate())
+    )
+    changed = [value for value in days if rebuild_shared_point_chains(value)]
+    if changed:
+        bump_suspicious_location_patterns_epoch()
+        broadcast_chains_changed(changed)
+    return len(changed)
 
 
 @shared_task(name="monitoring_app.tasks.update_lesson_attendance_last_out")
