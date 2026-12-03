@@ -24,7 +24,7 @@ export default function Layout({ children }: { children: ReactNode }) {
   const isLoginRoute = /\/(login|password-reset(\/[^/]+)?)\/?$/.test(path);
   const isKioskRoute =
     new URLSearchParams(location.search).get("kiosk") === "1" &&
-    (/\/(photo|map|dashboard)\/?$/.test(path) ||
+    (/\/(photo|map|dashboard|shared-points)\/?$/.test(path) ||
       /\/childdepartment\/[^/]+\/?$/.test(path));
   const isStructure = /\/app\/?$|\/(department|childdepartment)\//.test(path);
   const [theme, setTheme] = useState(readTheme);

@@ -12,17 +12,30 @@ import {
   FaSun,
   FaUpload,
   FaUserCheck,
+  FaUserFriends,
 } from "react-icons/fa";
+import type { IconType } from "react-icons";
 import Dropdown from "./Dropdown";
 import logoSrc from "../assets/logo.png";
 import { Link, useNavigate } from "../RouterUtils";
 import { useAuth } from "../store/hooks";
 
-const sections = [
+const sections: Array<{
+  to: string;
+  label: string;
+  short?: string;
+  icon: IconType;
+}> = [
   { to: "/", label: "Структура", icon: FaSitemap },
   { to: "/dashboard", label: "Аналитика", icon: FaChartPie },
   { to: "/map", label: "Карта", icon: FaMapMarkedAlt },
   { to: "/photo", label: "Фото", icon: FaImages },
+  {
+    to: "/shared-points",
+    label: "Совпадения",
+    short: "Точки",
+    icon: FaUserFriends,
+  },
 ];
 const spring = { type: "spring", stiffness: 420, damping: 38 } as const;
 
@@ -156,7 +169,7 @@ export function MobileDock({ theme, toggleTheme }: ShellNavProps) {
   const { username, pathname, isActive, signOut } = useShellNav();
   return (
     <nav className="dock" aria-label="Разделы">
-      {sections.map(({ to, label, icon: Icon }) => {
+      {sections.map(({ to, label, short, icon: Icon }) => {
         const active = isActive(to);
         return (
           <Link
@@ -182,7 +195,7 @@ export function MobileDock({ theme, toggleTheme }: ShellNavProps) {
               />
             )}
             <Icon aria-hidden />
-            <span>{label}</span>
+            <span>{short ?? label}</span>
           </Link>
         );
       })}

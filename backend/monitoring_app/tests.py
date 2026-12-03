@@ -913,6 +913,111 @@ class CaptureMetaSignalsTest(SimpleTestCase):
         self.assertEqual(fields["signals"], [])
 
 
+class SharedPointsDashboardTest(TestCase):
+    def setUp(self):
+        department = ChildDepartment.objects.create(id="D-DASH", name="Группа 01-01")
+        self.people = [
+            Staff.objects.create(
+                pin=f"S{4100 + index}S",
+                name=f"N{index}",
+                surname=f"S{index}",
+                department=department,
+            )
+            for index in range(3)
+        ]
+        self.user = User.objects.create_user(username="dash-user", password="x")
+        for day, minutes in ((date(2026, 3, 17), (0, 3, 7)), (date(2026, 3, 18), (0, 4))):
+            for person, minute in zip(self.people, minutes):
+                LessonAttendance.objects.create(
+                    staff=person,
+                    subject_name="Math",
+                    tutor_id=5,
+                    tutor="Tutor",
+                    first_in=timezone.make_aware(datetime(day.year, day.month, day.day, 9, minute)),
+                    latitude=43.2238235,
+                    longitude=71.7840958,
+                    date_at=day,
+                    staff_image_path=f"/p/{person.pin}_{day}.jpg",
+                )
+            rebuild_shared_point_chains(day)
+
+    def _snapshot(self, **kwargs):
+        from monitoring_app.shared_points import chains_snapshot
+
+        return chains_snapshot(date_from=date(2026, 3, 16), date_to=date(2026, 3, 22), **kwargs)
+
+    def test_snapshot_ranks_people_and_partners(self):
+        snapshot = self._snapshot()
+
+        self.assertEqual(
+            snapshot["summary"], {"chains": 2, "shown": 2, "critical": 1, "people": 3, "days": 2}
+        )
+        self.assertEqual(
+            [chain["date"] for chain in snapshot["chains"]], ["2026-03-18", "2026-03-17"]
+        )
+        top = snapshot["people"][0]
+        self.assertEqual((top["pin"], top["chainDays"], top["group"]), ("4100", 2, "Группа 01-01"))
+        self.assertEqual(top["partners"][0], {"pin": "4101", "fio": "S1 N1", "chains": 2})
+        self.assertEqual(self._snapshot(min_people=3)["summary"]["chains"], 1)
+
+    def _communicator(self, user):
+        from channels.testing import WebsocketCommunicator
+
+        from monitoring_app.ws_shared_points import SharedPointsConsumer
+
+        consumer = SharedPointsConsumer.as_asgi()
+
+        async def app(scope, receive, send):
+            return await consumer({**scope, "user": user}, receive, send)
+
+        return WebsocketCommunicator(app, "/ws/shared-points/")
+
+    async def test_anonymous_socket_is_closed(self):
+        from django.contrib.auth.models import AnonymousUser
+
+        communicator = self._communicator(AnonymousUser())
+        connected, code = await communicator.connect()
+        self.assertFalse(connected)
+        self.assertEqual(code, 4004)
+
+    async def test_subscribe_sends_snapshot_and_live_update(self):
+        from channels.layers import get_channel_layer
+
+        from monitoring_app.shared_points import SHARED_POINTS_GROUP
+
+        communicator = self._communicator(self.user)
+        connected, _code = await communicator.connect()
+        self.assertTrue(connected)
+
+        await communicator.send_json_to({"type": "ping"})
+        self.assertEqual((await communicator.receive_json_from())["type"], "pong")
+        await communicator.send_json_to(
+            {"action": "subscribe", "dateFrom": "2026-03-20", "dateTo": "2026-03-01"}
+        )
+        self.assertEqual(
+            await communicator.receive_json_from(), {"type": "error", "error": "invalid_filters"}
+        )
+
+        await communicator.send_json_to(
+            {"action": "subscribe", "dateFrom": "2026-03-16", "dateTo": "2026-03-22"}
+        )
+        snapshot = await communicator.receive_json_from(timeout=5)
+        self.assertEqual((snapshot["type"], snapshot["summary"]["chains"]), ("snapshot", 2))
+
+        layer = get_channel_layer()
+        assert layer is not None
+        await layer.group_send(
+            SHARED_POINTS_GROUP, {"type": "chains.changed", "days": ["2026-04-01"]}
+        )
+        self.assertTrue(await communicator.receive_nothing(timeout=1.5))
+        await layer.group_send(
+            SHARED_POINTS_GROUP, {"type": "chains.changed", "days": ["2026-03-17"]}
+        )
+        self.assertEqual((await communicator.receive_json_from(timeout=5))["type"], "changed")
+        self.assertEqual((await communicator.receive_json_from(timeout=5))["type"], "snapshot")
+        await communicator.disconnect()
+
+
 class LessonAttendanceAutoCloseTaskTest(TestCase):
     def setUp(self):
         self.staff = Staff.objects.create(

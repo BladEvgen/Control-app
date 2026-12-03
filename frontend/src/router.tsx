@@ -23,6 +23,9 @@ const StaffDetail = lazyWithRetry(
 const Dashboard = lazyWithRetry(() => import("./pages/Dashboard"));
 const MapPage = lazyWithRetry(() => import("./pages/MapDashboard"));
 const PhotoDashboard = lazyWithRetry(() => import("./pages/PhotoDashboard"));
+const SharedPointsDashboard = lazyWithRetry(
+  () => import("./pages/SharedPointsDashboard"),
+);
 const FaceLabPage = lazyWithRetry(() => import("./pages/FaceLabPage"));
 const ImportPage = lazyWithRetry(() => import("./pages/ImportPage"));
 
@@ -70,6 +73,10 @@ const router = createBrowserRouter([
           { path: addPrefix("/dashboard"), element: <Dashboard /> },
           { path: addPrefix("/map"), element: <MapPage /> },
           { path: addPrefix("/photo"), element: <PhotoDashboard /> },
+          {
+            path: addPrefix("/shared-points"),
+            element: <SharedPointsDashboard />,
+          },
           { path: addPrefix("/face-lab"), element: <FaceLabPage /> },
           { path: addPrefix("/import"), element: <ImportPage /> },
         ],
