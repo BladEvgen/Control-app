@@ -1170,6 +1170,44 @@ class LessonAttendance(models.Model, GeoItem):
         verbose_name_plural = "Посещаемость занятий"
 
 
+class LessonAttendanceCaptureMeta(models.Model):
+    if TYPE_CHECKING:
+        attendance_id: int
+
+    attendance = models.OneToOneField(
+        LessonAttendance,
+        on_delete=models.CASCADE,
+        primary_key=True,
+        related_name="capture_meta",
+        verbose_name="Отметка",
+    )
+    send_ip = models.CharField(
+        "IP при отправке фото", max_length=64, blank=True, default="", db_index=True
+    )
+    location_ip = models.CharField(
+        "IP при выборе локации", max_length=64, blank=True, default="", db_index=True
+    )
+    device_id = models.CharField(
+        "ID камеры в браузере", max_length=128, blank=True, default="", db_index=True
+    )
+    photo_sha256 = models.CharField(
+        "SHA-256 фото", max_length=64, blank=True, default="", db_index=True
+    )
+    clock_skew_seconds = models.IntegerField(
+        "Расхождение часов устройства, с", null=True, blank=True
+    )
+    signals = models.JSONField("Сигналы", default=list, blank=True)
+    data = models.JSONField("Метаданные", default=dict, blank=True)
+    created_at = models.DateTimeField("Создано", auto_now_add=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=["device_id", "created_at"], name="lsnmeta_device_created_idx")
+        ]
+        verbose_name = "Метаданные отметки"
+        verbose_name_plural = "Метаданные отметок"
+
+
 class ClassLocation(models.Model, GeoItem):
     if TYPE_CHECKING:
         id: int

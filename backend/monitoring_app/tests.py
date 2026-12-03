@@ -2,7 +2,9 @@ import asyncio
 import base64
 import hashlib
 import hmac
+import io
 import json
+import shutil
 import tempfile
 import time
 from datetime import date, datetime, timedelta
@@ -37,6 +39,7 @@ from monitoring_app.admin import (
 )
 from monitoring_app.attendance_fetcher import DayResult, compute_day
 from monitoring_app.cache_conf import Cache
+from monitoring_app.capture_meta import build_signals, capture_meta_fields, normalize_capture_meta
 from monitoring_app.consumers import (
     PHOTO_WS_PROTOCOL,
     STATE_CREATED_NO_PHOTO,
@@ -51,6 +54,7 @@ from monitoring_app.models import (
     ChildDepartment,
     ClassLocation,
     LessonAttendance,
+    LessonAttendanceCaptureMeta,
     Position,
     PublicHoliday,
     RemoteWork,
@@ -597,6 +601,86 @@ class LessonAttendanceBatchTaskTest(TestCase):
 
         self.assertEqual(LessonAttendance.objects.get().date_at, date(2026, 10, 16))
 
+    def _record(self, staff, capture_meta):
+        return {
+            "staff_pin": staff.pin,
+            "subject_name": "Subject",
+            "tutor_id": 1,
+            "tutor": "Tutor",
+            "first_in": "2026-11-26T09:02:36+05:00",
+            "latitude": 43.209539,
+            "longitude": 76.898852,
+            "capture_meta": capture_meta,
+        }
+
+    def test_saves_capture_meta_with_signals(self):
+        staff = Staff.objects.create(pin="S30262S", name="Test", surname="Staff")
+        meta = {
+            "server": {"received_at": "2026-11-26T09:02:36+05:00", "ip": "95.56.1.1"},
+            "location": {"logged_at": "2026-11-26T09:01:10+05:00", "ip": "10.0.0.5"},
+            "client": {"sent_at": "2026-11-26T08:40:00+05:00", "tz_offset_min": -300},
+        }
+
+        result = monitoring_tasks.process_lesson_attendance_batch(
+            [self._record(staff, meta)], None, None
+        )
+
+        self.assertEqual(result["error_records"], [])
+        capture = LessonAttendanceCaptureMeta.objects.get()
+        self.assertEqual(capture.attendance, LessonAttendance.objects.get())
+        self.assertEqual(capture.send_ip, "95.56.1.1")
+        self.assertEqual(capture.location_ip, "10.0.0.5")
+        self.assertEqual(capture.clock_skew_seconds, -1356)
+        self.assertEqual(capture.signals, ["device_clock_off"])
+
+    def test_broken_capture_meta_does_not_block_attendance(self):
+        staff = Staff.objects.create(pin="S30263S", name="Test", surname="Staff")
+
+        result = monitoring_tasks.process_lesson_attendance_batch(
+            [self._record(staff, "not-an-object")], None, None
+        )
+
+        self.assertEqual(result["error_records"], [])
+        self.assertEqual(LessonAttendance.objects.count(), 1)
+        self.assertFalse(LessonAttendanceCaptureMeta.objects.exists())
+
+    def _create_with_photo(self, staff, image, capture_meta=None):
+        folder = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, folder, ignore_errors=True)
+        target = (folder, str(Path(folder) / f"{staff.pin}_{LessonAttendance.objects.count()}.jpg"))
+        with patch.object(
+            monitoring_tasks.utils, "get_lesson_attendance_photo_path", return_value=target
+        ):
+            monitoring_tasks.process_lesson_attendance_batch(
+                [self._record(staff, capture_meta)], None, image
+            )
+        return LessonAttendanceCaptureMeta.objects.get(
+            attendance=LessonAttendance.objects.latest("id")
+        )
+
+    def test_photo_is_analyzed_without_client_meta(self):
+        staff = Staff.objects.create(pin="S30264S", name="Test", surname="Staff")
+        image = _jpeg_bytes((10, 20, 30))
+
+        capture = self._create_with_photo(staff, image)
+
+        self.assertEqual(capture.photo_sha256, hashlib.sha256(image).hexdigest())
+        self.assertEqual(capture.data["analysis"]["width"], 4)
+        self.assertEqual(capture.signals, [])
+
+    def test_same_photo_and_device_across_people(self):
+        first = Staff.objects.create(pin="S30265S", name="A", surname="A")
+        second = Staff.objects.create(pin="S30266S", name="B", surname="B")
+        image = _jpeg_bytes((90, 90, 90))
+        device = {"client": {"camera_device_id": "a1b2c3"}}
+
+        self._create_with_photo(first, image, device)
+        again = self._create_with_photo(first, image, device)
+        other = self._create_with_photo(second, image, device)
+
+        self.assertEqual(again.signals, ["photo_reused"])
+        self.assertEqual(other.signals, ["photo_shared", "shared_device"])
+
     def test_logs_recovery_record_without_photo_on_failure(self):
         first_in = timezone.make_aware(datetime(2026, 10, 20, 9, 15))
         record = {
@@ -618,6 +702,212 @@ class LessonAttendanceBatchTaskTest(TestCase):
         recovery_record = json.loads(recovery_log.split("recovery_record=", 1)[1])
         self.assertEqual(recovery_record, {**record, "first_in": str(first_in)})
         self.assertNotIn("photo-must-not-be-logged", recovery_log)
+
+
+def _capture_fields(raw: Any, **kwargs: Any) -> dict[str, Any]:
+    fields = capture_meta_fields(raw, **kwargs)
+    assert fields is not None
+    return fields
+
+
+def _jpeg_bytes(color: tuple[int, int, int]) -> bytes:
+    from PIL import Image
+
+    buffer = io.BytesIO()
+    Image.new("RGB", (4, 6), color).save(buffer, "JPEG")
+    return buffer.getvalue()
+
+
+class CaptureMetaSignalsTest(SimpleTestCase):
+    def test_normalize_keeps_known_fields_only(self):
+        meta = normalize_capture_meta(
+            {
+                "server": {"ip": " 1.2.3.4 ", "secret": "x", "received_at": "garbage"},
+                "client": {"touch_points": "5", "webdriver": "true", "pixel_ratio": "nan"},
+                "extra": {"a": 1},
+            }
+        )
+
+        self.assertEqual(
+            meta,
+            {"server": {"ip": "1.2.3.4"}, "client": {"touch_points": 5, "webdriver": True}},
+        )
+
+    def test_normalize_rejects_non_objects(self):
+        self.assertEqual(normalize_capture_meta("x"), {})
+        self.assertEqual(normalize_capture_meta({"server": "x"}), {})
+        self.assertIsNone(capture_meta_fields([]))
+
+    def test_honest_phone_has_no_signals(self):
+        meta = normalize_capture_meta(
+            {
+                "server": {
+                    "received_at": "2026-11-26T09:02:36+05:00",
+                    "ip": "95.56.1.1",
+                    "user_agent": "Mozilla/5.0 (Linux; Android 14) Mobile",
+                },
+                "location": {
+                    "logged_at": "2026-11-26T09:01:10+05:00",
+                    "position_time": "2026-11-26T09:01:08+05:00",
+                    "ip": "95.56.1.1",
+                    "user_agent": "Mozilla/5.0 (Linux; Android 14) Mobile",
+                    "accuracy": 12,
+                },
+                "client": {
+                    "sent_at": "2026-11-26T09:02:35+05:00",
+                    "tz_offset_min": -180,
+                    "touch_points": 5,
+                    "platform": "Linux armv81",
+                    "camera_label": "camera2 1, facing front",
+                    "gpu_renderer": "Adreno (TM) 642L",
+                    "devtools_gap_px": 0,
+                    "geo_samples": 4,
+                    "geo_distinct": 4,
+                    "geo_accuracy_min": 8,
+                    "geo_accuracy_max": 14,
+                    "geo_latitude": 43.20955,
+                    "geo_longitude": 76.89886,
+                },
+            }
+        )
+
+        self.assertEqual(build_signals(meta, latitude=43.209539, longitude=76.898852), [])
+
+    def test_desktop_cheater_collects_every_signal(self):
+        meta = normalize_capture_meta(
+            {
+                "server": {
+                    "received_at": "2026-11-26T09:30:00+05:00",
+                    "ip": "95.56.1.2",
+                    "user_agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)",
+                },
+                "location": {
+                    "logged_at": "2026-11-26T09:00:00+05:00",
+                    "position_time": "2026-11-26T08:00:00+05:00",
+                    "ip": "95.56.1.1",
+                    "user_agent": "Mozilla/5.0 (Windows NT 10.0) Other",
+                    "accuracy": 900,
+                    "test_mode": True,
+                },
+                "client": {
+                    "sent_at": "2026-11-26T09:20:00+05:00",
+                    "touch_points": 0,
+                    "platform": "Win32",
+                    "webdriver": True,
+                    "camera_label": "OBS Virtual Camera",
+                    "gpu_renderer": "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))",
+                    "devtools_gap_px": 400,
+                    "visibility_changes": 2,
+                    "frame_samples": 6,
+                    "frame_identical": 5,
+                    "geo_samples": 5,
+                    "geo_distinct": 1,
+                    "geo_accuracy_min": 5,
+                    "geo_accuracy_max": 5,
+                    "geo_latitude": 43.30,
+                    "geo_longitude": 76.90,
+                },
+            }
+        )
+
+        self.assertEqual(
+            build_signals(meta, latitude=43.209539, longitude=76.898852),
+            [
+                "virtual_camera",
+                "automation",
+                "device_clock_off",
+                "frozen_gps",
+                "test_mode",
+                "static_frames",
+                "emulator_gpu",
+                "devtools_open",
+                "position_time_off",
+                "geo_jump",
+                "ua_changed",
+                "low_geo_accuracy",
+                "desktop_device",
+            ],
+        )
+
+    def test_mobile_user_agent_on_desktop_is_emulated(self):
+        meta = normalize_capture_meta(
+            {
+                "server": {"user_agent": "Mozilla/5.0 (iPhone; CPU iPhone OS 17_0) Mobile"},
+                "client": {
+                    "platform": "Win32",
+                    "touch_points": 1,
+                    "video_input_labels": "ManyCam; HD Camera",
+                },
+            }
+        )
+
+        self.assertEqual(build_signals(meta), ["emulated_mobile", "virtual_camera_installed"])
+
+    def test_real_gps_with_wifi_accuracy_is_not_frozen(self):
+        meta = normalize_capture_meta(
+            {
+                "client": {
+                    "geo_samples": 5,
+                    "geo_distinct": 1,
+                    "geo_accuracy_min": 40,
+                    "geo_accuracy_max": 40,
+                }
+            }
+        )
+
+        self.assertEqual(build_signals(meta), [])
+
+    def test_ipad_toolbar_is_not_devtools(self):
+        meta = normalize_capture_meta(
+            {
+                "server": {
+                    "user_agent": "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) Version/17.4 Safari"
+                },
+                "client": {"platform": "MacIntel", "touch_points": 5, "devtools_gap_px": 220},
+            }
+        )
+
+        self.assertEqual(build_signals(meta), [])
+
+    def test_live_camera_frames_are_not_static(self):
+        live = normalize_capture_meta(
+            {"client": {"frame_samples": 6, "frame_identical": 1, "frame_diff_mean": 0.8}}
+        )
+        short = normalize_capture_meta({"client": {"frame_samples": 2, "frame_identical": 1}})
+
+        self.assertEqual(build_signals(live), [])
+        self.assertEqual(build_signals(short), [])
+
+    def test_camera_exif_is_parsed_on_server(self):
+        from PIL import Image
+
+        exif = Image.Exif()
+        exif[0x010F] = "samsung"
+        exif[0x0110] = "SM-A546E"
+        exif[0x8769] = {0x9003: "2026:11:26 09:02:31", 0x9011: "+05:00", 0x8827: 400}
+        raw = base64.b64encode(exif.tobytes()).decode()
+
+        fields = _capture_fields({"exif": raw, "client": {"ua_model": "SM-A546E"}})
+        stranger = _capture_fields({"exif": raw, "client": {"ua_model": "Pixel 7"}})
+
+        self.assertEqual(fields["data"]["exif"]["model"], "SM-A546E")
+        self.assertEqual(fields["data"]["exif"]["iso"], 400)
+        self.assertEqual(fields["signals"], [])
+        self.assertEqual(stranger["signals"], ["exif_model_mismatch"])
+        self.assertIsNone(capture_meta_fields({"exif": base64.b64encode(b"not exif").decode()}))
+        self.assertIsNone(capture_meta_fields({"exif": "%%%"}))
+
+    def test_image_analysis(self):
+        image = _jpeg_bytes((200, 200, 200))
+        fields = _capture_fields(None, image_content=image)
+
+        analysis = fields["data"]["analysis"]
+        self.assertEqual(fields["photo_sha256"], hashlib.sha256(image).hexdigest())
+        self.assertEqual(
+            (analysis["width"], analysis["height"], analysis["format"]), (4, 6, "JPEG")
+        )
+        self.assertGreater(analysis["luma_mean"], 150)
+        self.assertEqual(fields["signals"], [])
 
 
 class LessonAttendanceAutoCloseTaskTest(TestCase):
@@ -1785,6 +2075,33 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         self.assertEqual(response.data["summary"]["staffAnalyzed"], 6)
         self.assertEqual(response.data["usersByPin"], {})
 
+    def test_marks_carry_capture_meta(self):
+        department = self._create_department("D-META")
+        staff = self._create_staff("6301", department)
+        lessons = [
+            self._create_lesson(
+                staff, date(2026, 3, day), latitude=43.2095390, longitude=76.8988520, hour=9
+            )
+            for day in (16, 17, 18)
+        ]
+        self.assertEqual(
+            self._get(department).data["usersByPin"]["6301"]["datesByDate"]["2026-03-16"]["marks"][
+                0
+            ]["meta"],
+            None,
+        )
+        LessonAttendanceCaptureMeta.objects.create(
+            attendance=lessons[0],
+            **_capture_fields({"client": {"webdriver": True}, "server": {"ip": "1.1.1.1"}}),
+        )
+
+        mark = self._get(department).data["usersByPin"]["6301"]["datesByDate"]["2026-03-16"][
+            "marks"
+        ][0]
+
+        self.assertEqual(mark["meta"]["signals"], ["automation"])
+        self.assertEqual(mark["meta"]["sendIp"], "1.1.1.1")
+
     def test_jitter_without_identical_point_is_not_flagged(self):
         department = self._create_department("D-JITTER")
         staff = self._create_staff("6201", department)
@@ -1985,6 +2302,29 @@ class AttendanceMediaAccessTest(APITestCase):
     def test_anonymous_request_is_rejected(self):
         self.assertIn(self.client.get(self.media_url).status_code, (401, 403))
         self.assertIn(self.client.get(self.photo_url).status_code, (401, 403))
+
+    def test_capture_meta_endpoint(self):
+        url = reverse("lesson_attendance_capture_meta", args=[self.lesson.pk])
+        self.assertIn(self.client.get(url).status_code, (401, 403))
+
+        self.client.credentials(HTTP_X_API_KEY=self.api_key.key)
+        empty = self.client.get(url)
+        self.assertEqual(empty.status_code, 200)
+        self.assertIsNone(empty.data["meta"])
+        self.assertIn("virtual_camera", empty.data["signalLegend"])
+        self.assertEqual(empty.data["signalLevels"]["virtual_camera"], "high")
+
+        LessonAttendanceCaptureMeta.objects.create(
+            attendance=self.lesson,
+            **_capture_fields({"client": {"camera_label": "OBS Virtual Camera"}}),
+        )
+        filled = self.client.get(url)
+        self.assertEqual(filled.data["meta"]["signals"], ["virtual_camera"])
+        self.assertEqual(filled.data["meta"]["cameraLabel"], "OBS Virtual Camera")
+        self.assertEqual(filled.data["data"], {"client": {"camera_label": "OBS Virtual Camera"}})
+
+        missing = reverse("lesson_attendance_capture_meta", args=[self.lesson.pk + 999])
+        self.assertEqual(self.client.get(missing).status_code, 404)
 
     def test_api_key_reads_media_and_lesson_photo(self):
         self.client.credentials(HTTP_X_API_KEY=self.api_key.key)

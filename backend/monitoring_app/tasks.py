@@ -13,6 +13,7 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from monitoring_app import models, utils
+from monitoring_app.capture_meta import capture_meta_fields, order_signals, related_signals
 from monitoring_app.photo_ws_broadcast import (
     broadcast_lesson_attendance_photo_meta_updates,
 )
@@ -571,6 +572,13 @@ def update_lesson_attendance_last_out():
         raise
 
 
+def _coordinate(value: Any) -> Optional[float]:
+    try:
+        return float(value)
+    except (TypeError, ValueError):
+        return None
+
+
 @shared_task
 def process_lesson_attendance_batch(attendance_data, _image_name, image_content):
     """
@@ -686,6 +694,34 @@ def process_lesson_attendance_batch(attendance_data, _image_name, image_content)
                 staff_image_path=file_path,
             )
             success_records.append({"id": lesson_attendance.id})
+            try:
+                meta_fields = capture_meta_fields(
+                    record.get("capture_meta"),
+                    latitude=_coordinate(latitude),
+                    longitude=_coordinate(longitude),
+                    image_content=image_content,
+                )
+                if meta_fields is not None:
+                    if records_count == 1:
+                        meta_fields["signals"] = order_signals(
+                            meta_fields["signals"]
+                            + related_signals(
+                                staff_id=staff.id,
+                                attendance_id=lesson_attendance.id,
+                                photo_sha256=meta_fields["photo_sha256"],
+                                device_id=meta_fields["device_id"],
+                            )
+                        )
+                    models.LessonAttendanceCaptureMeta.objects.create(
+                        attendance=lesson_attendance, **meta_fields
+                    )
+            except Exception as e:
+                logger.warning(
+                    "%s capture_meta_save_failed lesson_id=%s error=%s",
+                    log_prefix,
+                    lesson_attendance.id,
+                    e,
+                )
             logger.debug(
                 "%s created lesson_id=%s staff_pin=%s tutor_id=%s",
                 log_prefix,

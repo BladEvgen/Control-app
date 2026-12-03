@@ -30,6 +30,7 @@ import { Toggle } from "../components/Toggle";
 import useWindowSize from "../hooks/useWindowSize";
 import EditableDateField from "../components/EditableDateField";
 import PhotoPadVerdictPanel from "../components/PhotoPadVerdictPanel";
+import CaptureMetaPanel from "../components/CaptureMetaPanel";
 import {
   formatCalendarDate,
   localDate,
@@ -3527,6 +3528,12 @@ const PhotoDashboard: React.FC = () => {
                             photo={p}
                             effectiveStatus={effectiveStatus}
                             className="mt-3 w-full"
+                          />
+                        ) : null}
+                        {p.id ? (
+                          <CaptureMetaPanel
+                            attendanceId={p.id}
+                            className="mt-2 w-full"
                           />
                         ) : null}
                         {p.tutorInfo && (

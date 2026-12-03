@@ -33,6 +33,7 @@ from .models import (
     ChildDepartment,
     ClassLocation,
     LessonAttendance,
+    LessonAttendanceCaptureMeta,
     PublicHoliday,
     Staff,
     StaffAttendance,
@@ -205,6 +206,15 @@ def invalidate_staff_cache_on_save(sender, instance, created, **kwargs):
             invalidate_cache(f"child_department_detail_v2_{instance.department.id}")
         bump_suspicious_location_patterns_epoch()
         logger.info("Invalidated staff cache for PIN: %s", instance.pin)
+
+
+@receiver(post_save, sender=LessonAttendanceCaptureMeta)
+def invalidate_patterns_on_capture_meta_save(sender, instance, created, **kwargs):
+    _ = sender
+    _ = instance
+    _ = created
+    _ = kwargs
+    bump_suspicious_location_patterns_epoch()
 
 
 @receiver(post_delete, sender=Staff)

@@ -74,6 +74,11 @@ from monitoring_app.cache_conf import (
     invalidate_staff_detail_for_pin,
     set_tracked,
 )
+from monitoring_app.capture_meta import FIELD_TYPES as CAPTURE_FIELD_TYPES
+from monitoring_app.capture_meta import SCHEMA as CAPTURE_SCHEMA
+from monitoring_app.capture_meta import SIGNAL_LABELS as CAPTURE_SIGNAL_LABELS
+from monitoring_app.capture_meta import SIGNAL_LEVELS as CAPTURE_SIGNAL_LEVELS
+from monitoring_app.capture_meta import capture_meta_payload
 from monitoring_app.custom_jwt import (
     SESSION_START_CLAIM,
     STAFF_ID_CLAIM,
@@ -331,7 +336,117 @@ LESSON_REPORT_CACHE_VERSION = models.LessonAttendance.REPORT_FILTER_CACHE_VERSIO
 SUSPICIOUS_LOCATION_PATTERNS_EPOCH_CACHE_KEY = "suspicious_location_patterns_epoch"
 
 
-SUSPICIOUS_LOCATION_PATTERNS_CACHE_VERSION = "v13"
+def _capture_meta_field_schema(kind: str) -> openapi.Schema:
+    if kind == "date-time":
+        return openapi.Schema(type=openapi.TYPE_STRING, format=openapi.FORMAT_DATETIME)
+    return openapi.Schema(type=kind)
+
+
+CAPTURE_META_SCHEMA = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    x_nullable=True,
+    description=(
+        "Необязательные метаданные отметки для антифрода. Группы: server (сервер dot: время "
+        "приёма, IP, User-Agent), location (шаг выбора локации в журнале), photo (файл фото "
+        "на стороне dot), client (устройство, браузер, камера, геозамеры на странице камеры). "
+        "Неизвестные ключи и значения неверного типа отбрасываются; ошибка в capture_meta "
+        "не мешает созданию отметки."
+    ),
+    properties={
+        **{
+            group: openapi.Schema(
+                type=openapi.TYPE_OBJECT,
+                properties={
+                    key: _capture_meta_field_schema(CAPTURE_FIELD_TYPES[parser])
+                    for key, parser in fields.items()
+                },
+            )
+            for group, fields in CAPTURE_SCHEMA.items()
+        },
+        "exif": openapi.Schema(
+            type=openapi.TYPE_STRING,
+            format=openapi.FORMAT_BASE64,
+            description=(
+                "Сырой блок APP1 (начинается с Exif\\0\\0, до 64 КБ) из JPEG, который отдала сама "
+                "камера через ImageCapture.takePhoto() в момент снимка. Разбирается на сервере: "
+                "производитель, модель, время съёмки, выдержка, диафрагма, ISO, фокусное расстояние."
+            ),
+        ),
+    },
+)
+CAPTURE_SIGNAL_LEGEND_SCHEMA = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    description="Описание кодов сигналов метаданных.",
+    additional_properties=openapi.Schema(type=openapi.TYPE_STRING),
+    example=dict(CAPTURE_SIGNAL_LABELS),
+)
+CAPTURE_SIGNAL_LEVELS_SCHEMA = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    description="Уровень каждого сигнала: high, medium, info.",
+    additional_properties=openapi.Schema(type=openapi.TYPE_STRING, enum=["high", "medium", "info"]),
+    example=dict(CAPTURE_SIGNAL_LEVELS),
+)
+_CAPTURE_PAYLOAD_STRINGS = (
+    "sendIp",
+    "locationIp",
+    "timezone",
+    "cameraLabel",
+    "cameraSize",
+    "deviceModel",
+    "modelHint",
+    "platform",
+    "platformVersion",
+    "browser",
+    "gpu",
+    "screen",
+    "connection",
+    "userAgent",
+    "deviceId",
+    "photoSha256",
+    "photoSize",
+    "liveFrames",
+    "stillStatus",
+    "exifCamera",
+    "exifTakenAt",
+    "exifSettings",
+    "exifSoftware",
+)
+_CAPTURE_PAYLOAD_MOMENTS = ("receivedAt", "locationLoggedAt", "positionTime", "deviceTime")
+_CAPTURE_PAYLOAD_NUMBERS = ("geoAccuracyM", "cameraGeoSpreadM", "frameRate")
+_CAPTURE_PAYLOAD_INTEGERS = ("clockSkewSeconds", "cameraGeoSamples", "touchPoints")
+CAPTURE_META_PAYLOAD_SCHEMA = openapi.Schema(
+    type=openapi.TYPE_OBJECT,
+    x_nullable=True,
+    description="Сводка метаданных отметки для интерфейса.",
+    properties={
+        "signals": openapi.Schema(
+            type=openapi.TYPE_ARRAY,
+            items=openapi.Schema(type=openapi.TYPE_STRING),
+            description="Коды сигналов, сначала high, потом medium и info.",
+        ),
+        **{
+            name: openapi.Schema(type=openapi.TYPE_STRING, x_nullable=True)
+            for name in _CAPTURE_PAYLOAD_STRINGS
+        },
+        **{
+            name: openapi.Schema(
+                type=openapi.TYPE_STRING, format=openapi.FORMAT_DATETIME, x_nullable=True
+            )
+            for name in _CAPTURE_PAYLOAD_MOMENTS
+        },
+        **{
+            name: openapi.Schema(type=openapi.TYPE_NUMBER, x_nullable=True)
+            for name in _CAPTURE_PAYLOAD_NUMBERS
+        },
+        **{
+            name: openapi.Schema(type=openapi.TYPE_INTEGER, x_nullable=True)
+            for name in _CAPTURE_PAYLOAD_INTEGERS
+        },
+    },
+)
+
+
+SUSPICIOUS_LOCATION_PATTERNS_CACHE_VERSION = "v15"
 SUSPICIOUS_LOCATION_PATTERNS_CACHE_TTL = 60 * 60
 SUSPICIOUS_LOCATION_EXACT_REPEAT_MIN_DAYS = 3
 SUSPICIOUS_LOCATION_CRITICAL_MIN_DAYS = 5
@@ -2020,6 +2135,8 @@ def department_attendance_confirmation(request):
                         type=openapi.TYPE_OBJECT,
                         additional_properties=openapi.Schema(type=openapi.TYPE_STRING),
                     ),
+                    "signalLegend": CAPTURE_SIGNAL_LEGEND_SCHEMA,
+                    "signalLevels": CAPTURE_SIGNAL_LEVELS_SCHEMA,
                     "datesByDate": openapi.Schema(
                         type=openapi.TYPE_OBJECT,
                         additional_properties=openapi.Schema(type=openapi.TYPE_OBJECT),
@@ -2169,6 +2286,7 @@ def suspicious_location_patterns(request):
 
     users_payload: dict[str, dict[str, Any]] = {}
     date_groups: dict[str, dict[str, dict[str, Any]]] = defaultdict(dict)
+    marks_by_id: dict[int, dict[str, Any]] = {}
     for staff_id, rows in rows_by_staff.items():
         days_by_signature: dict[str, set[datetime.date]] = defaultdict(set)
         for row in rows:
@@ -2246,10 +2364,12 @@ def suspicious_location_patterns(request):
                         "lat": float(row["latitude"]),
                         "lon": float(row["longitude"]),
                         "repeated": row["signature"] in repeated_signatures,
+                        "meta": None,
                     }
                     for row in day_rows
                 ],
             }
+            marks_by_id.update((mark["id"], mark) for mark in day_entry["marks"])
             dates_by_date[day.isoformat()] = day_entry
             date_groups[day.isoformat()][pin_short] = {
                 "fio": fio,
@@ -2274,6 +2394,11 @@ def suspicious_location_patterns(request):
             "datesByDate": dates_by_date,
         }
 
+    for capture in models.LessonAttendanceCaptureMeta.objects.filter(
+        attendance_id__in=list(marks_by_id)
+    ):
+        marks_by_id[capture.attendance_id]["meta"] = capture_meta_payload(capture)
+
     dates_payload = {
         date_value: {
             "usersByPin": {
@@ -2292,6 +2417,8 @@ def suspicious_location_patterns(request):
             "datesFlagged": len(dates_payload),
         },
         "reasonLegend": dict(SUSPICIOUS_LOCATION_REASON_LEGEND),
+        "signalLegend": dict(CAPTURE_SIGNAL_LABELS),
+        "signalLevels": dict(CAPTURE_SIGNAL_LEVELS),
         "datesByDate": dates_payload,
         "usersByPin": users_payload,
     }
@@ -5933,7 +6060,12 @@ def create_lesson_attendance(request):
     - latitude (float): Широта (допускается 0).
     - longitude (float): Долгота (допускается 0).
 
-    Необязательное поле: subject_name (str).
+    Необязательные поля: subject_name (str) и capture_meta (object). capture_meta: метаданные
+    отметки для антифрода, группы server, location, photo, client (полный список полей в
+    monitoring_app.capture_meta.SCHEMA и в схеме JSON-эндпоинта). Неизвестные ключи
+    отбрасываются, ошибка в capture_meta не мешает созданию записи. Фото дополнительно
+    анализируется на сервере (SHA-256, размер, яркость), сигналы видны в
+    GET /api/lesson_attendance/<id>/capture_meta/.
 
     Пример значения для attendance_data (одна запись):
         [
@@ -6162,6 +6294,7 @@ _lesson_attendance_json_schema = openapi.Schema(
                     "latitude": openapi.Schema(type=openapi.TYPE_NUMBER, example=43.207674),
                     "longitude": openapi.Schema(type=openapi.TYPE_NUMBER, example=76.851377),
                     "subject_name": openapi.Schema(type=openapi.TYPE_STRING, example="Математика"),
+                    "capture_meta": CAPTURE_META_SCHEMA,
                 },
             ),
         ),
@@ -8091,6 +8224,47 @@ def lesson_attendance_photo(request, attendance_id: int):
     if record is None or not record.staff_image_path:
         raise Http404("Photo not found")
     return _attendance_file_response(Path(str(record.staff_image_path)))
+
+
+@swagger_auto_schema(
+    method="GET",
+    operation_summary="Метаданные отметки занятия",
+    operation_description=(
+        "Метаданные, которые журнал dot прислал вместе с отметкой (capture_meta), "
+        "анализ фото на сервере и сигналы антифрода. Доступ: JWT, cookie access_token "
+        "или X-API-KEY. meta и data равны null, если отметка сделана без метаданных."
+    ),
+    responses={
+        200: openapi.Response(
+            description="Метаданные отметки.",
+            schema=openapi.Schema(
+                type=openapi.TYPE_OBJECT,
+                properties={
+                    "meta": CAPTURE_META_PAYLOAD_SCHEMA,
+                    "data": CAPTURE_META_SCHEMA,
+                    "signalLegend": CAPTURE_SIGNAL_LEGEND_SCHEMA,
+                    "signalLevels": CAPTURE_SIGNAL_LEVELS_SCHEMA,
+                },
+            ),
+        ),
+        404: openapi.Response(description="Отметка не найдена."),
+    },
+)
+@api_view(["GET"])
+@authentication_classes(ATTENDANCE_MEDIA_AUTHENTICATION)
+@permission_classes([permissions.IsAuthenticatedOrAPIKey])
+def lesson_attendance_capture_meta(request, attendance_id: int):
+    if not models.LessonAttendance.objects.filter(pk=attendance_id).exists():
+        raise Http404("Attendance not found")
+    capture = models.LessonAttendanceCaptureMeta.objects.filter(attendance_id=attendance_id).first()
+    return Response(
+        {
+            "meta": capture_meta_payload(capture),
+            "data": capture.data if capture else None,
+            "signalLegend": dict(CAPTURE_SIGNAL_LABELS),
+            "signalLevels": dict(CAPTURE_SIGNAL_LEVELS),
+        }
+    )
 
 
 @api_view(["GET"])

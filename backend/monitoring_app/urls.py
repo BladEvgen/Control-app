@@ -110,6 +110,11 @@ urlpatterns = [
         name="lesson_attendance_photo",
     ),
     path(
+        "api/lesson_attendance/<int:attendance_id>/capture_meta/",
+        views.lesson_attendance_capture_meta,
+        name="lesson_attendance_capture_meta",
+    ),
+    path(
         "api/lesson_attendance/photo_verdicts/",
         views.lesson_attendance_photo_verdicts,
         name="lesson_attendance_photo_verdicts",
