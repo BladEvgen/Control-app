@@ -188,7 +188,94 @@ def _normalize_person_item(item: Dict[str, Any]) -> Dict[str, Any]:
         "name": (item.get("name") or "").strip() or "",
         "lastName": (item.get("lastName") or item.get("last_name") or "").strip() or "",
         "deptCode": item.get("deptCode") or item.get("dept_code"),
+        "deptName": (item.get("deptName") or "").strip(),
     }
+
+
+def fetch_department(code: str) -> Optional[Dict[str, Any]]:
+    """Отдел СКУД по коду (GET /api/department/get/{code}) или ``None``."""
+    import requests
+
+    api_key = getattr(settings, "API_KEY", None)
+    base_url = (getattr(settings, "API_URL", None) or "").strip().rstrip("/")
+    if not api_key or not base_url:
+        return None
+    try:
+        response = requests.get(
+            f"{base_url}/api/department/get/{code}",
+            params={"access_token": api_key},
+            timeout=_FETCH_TOTAL_TIMEOUT,
+        )
+        body = response.json()
+    except Exception as e:
+        logger.warning("department/get/%s failed: %s", code, e)
+        return None
+    data = body.get("data") if isinstance(body, dict) and body.get("code") == 0 else None
+    return data if isinstance(data, dict) else None
+
+
+def _move_to_skud_departments(
+    external_by_pin: Dict[str, Dict[str, Any]],
+    result: Dict[str, Any],
+    dry_run: bool,
+) -> None:
+    """Переносит сотрудников в отдел, в котором они стоят в СКУД.
+
+    Недостающие отделы создаются с названием и родителем из СКУД; родитель ставится,
+    только если он уже есть в control.
+    """
+    current = dict(
+        models.Staff.objects.filter(pin__in=list(external_by_pin)).values_list(
+            "pin", "department_id"
+        )
+    )
+    wanted: Dict[str, str] = {}
+    for pin, person in external_by_pin.items():
+        code = str(person.get("deptCode") or "").strip()
+        if code and pin in current and current[pin] != code:
+            wanted[pin] = code
+    if not wanted:
+        return
+    codes = set(wanted.values())
+    known = set(models.ChildDepartment.objects.filter(id__in=codes).values_list("id", flat=True))
+    names = {
+        str(person.get("deptCode")).strip(): person.get("deptName") or ""
+        for person in external_by_pin.values()
+        if person.get("deptCode")
+    }
+    new_depts: Dict[str, Dict[str, Any]] = {}
+    for code in sorted(codes - known):
+        skud = fetch_department(code) or {}
+        name = (skud.get("name") or names.get(code) or "").strip()
+        if not name:
+            result["errors"].append(f"нет названия отдела {code} в СКУД")
+            continue
+        new_depts[code] = {"name": name, "parent": str(skud.get("parentCode") or "") or None}
+    movable = {pin: code for pin, code in wanted.items() if code in known or code in new_depts}
+    result["departments_created"] = len(new_depts)
+    result["moved"] = len(movable)
+    result["moved_examples"] = [
+        {"pin": pin, "from": current[pin], "to": code} for pin, code in list(movable.items())[:10]
+    ]
+    if dry_run or not movable:
+        return
+    models.ChildDepartment.objects.bulk_create(
+        [models.ChildDepartment(id=code, name=dept["name"]) for code, dept in new_depts.items()]
+    )
+    existing = set(
+        models.ChildDepartment.objects.filter(
+            id__in={dept["parent"] for dept in new_depts.values() if dept["parent"]}
+        ).values_list("id", flat=True)
+    )
+    for code, dept in new_depts.items():
+        if dept["parent"] in existing and dept["parent"] != code:
+            models.ChildDepartment.objects.filter(id=code).update(parent_id=dept["parent"])
+    by_code: Dict[str, List[str]] = {}
+    for pin, code in movable.items():
+        by_code.setdefault(code, []).append(pin)
+    for code, pins in by_code.items():
+        models.Staff.objects.filter(pin__in=pins).update(department_id=code)
+    logger.info("Staff sync: moved %s staff, created %s departments", len(movable), len(new_depts))
 
 
 def _bulk_create_staff(
@@ -365,8 +452,10 @@ def sync_staff_from_external(dry_run: bool = False) -> Dict[str, Any]:
                     to_add_pins=to_add_pins,
                     result=result,
                 )
+            _move_to_skud_departments(external_by_pin, result, dry_run=False)
     else:
         result["archived"] = len(to_delete_pins)
         result["created"] = len(to_add_pins)
+        _move_to_skud_departments(external_by_pin, result, dry_run=True)
 
     return result

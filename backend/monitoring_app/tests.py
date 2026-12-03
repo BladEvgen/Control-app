@@ -4661,6 +4661,43 @@ class StaffSyncArchiveTest(TestCase):
         self.assertEqual(StaffAttendance.objects.filter(staff=kept).count(), 1)
 
 
+class StaffSyncDepartmentMoveTest(TestCase):
+    def test_staff_follow_their_skud_department(self):
+        from monitoring_app import staff_sync
+
+        ChildDepartment.objects.create(id="99998", name="резиденты")
+        ChildDepartment.objects.create(id="8100", name="Хир 25-01", parent_id="99998")
+        moved = Staff.objects.create(pin="S1S", name="Мария", surname="Т", department_id="99998")
+        created = Staff.objects.create(pin="S2S", name="Анна", surname="У", department_id="99998")
+        stays = Staff.objects.create(pin="S3S", name="Ли", surname="К", department_id="8100")
+        persons = [
+            {"pin": "S1S", "name": "Мария", "lastName": "Т", "deptCode": "8100"},
+            {"pin": "S2S", "name": "Анна", "lastName": "У", "deptCode": "8856"},
+            {"pin": "S3S", "name": "Ли", "lastName": "К", "deptCode": "8100"},
+        ]
+        skud_dept = {"code": "8856", "name": "Дерма 25-04", "parentCode": "99998"}
+        with (
+            patch.object(staff_sync, "fetch_persons_by_pins", return_value=(persons, set(), None)),
+            patch.object(staff_sync, "fetch_department", return_value=skud_dept),
+        ):
+            preview = staff_sync.sync_staff_from_external(dry_run=True)
+            self.assertEqual((preview["moved"], preview["departments_created"]), (2, 1))
+            self.assertFalse(ChildDepartment.objects.filter(id="8856").exists())
+            result = staff_sync.sync_staff_from_external()
+
+        self.assertEqual((result["moved"], result["departments_created"]), (2, 1))
+        dept = ChildDepartment.objects.get(id="8856")
+        self.assertEqual((dept.name, dept.parent_id), ("Дерма 25-04", "99998"))
+        moved.refresh_from_db()
+        created.refresh_from_db()
+        stays.refresh_from_db()
+        self.assertEqual(
+            (moved.department_id, created.department_id, stays.department_id),
+            ("8100", "8856", "8100"),
+        )
+
+
+@override_settings(STAFF_SYNC_API_KEY_NAMES=("commander-staff-sync",))
 class StaffSyncApiTest(APITestCase):
     def setUp(self):
         self.allowed = APIKey.objects.create(key_name="commander-staff-sync", key="allowed-key")
