@@ -267,6 +267,8 @@ class DepartmentAttendanceConfirmationLessonDayTests(APITestCase):
         hour: int,
         auto_status: str = LessonAttendance.PHOTO_SPOOF_STATUS_CLEAN,
         manual_verdict: str = LessonAttendance.PHOTO_MANUAL_VERDICT_NONE,
+        latitude: float = 43.2389,
+        longitude: float = 76.8897,
     ) -> None:
         first_in = timezone.make_aware(
             datetime.datetime(
@@ -284,8 +286,8 @@ class DepartmentAttendanceConfirmationLessonDayTests(APITestCase):
             tutor="Tutor",
             first_in=first_in,
             last_out=first_in + datetime.timedelta(hours=1),
-            latitude=43.2389,
-            longitude=76.8897,
+            latitude=latitude,
+            longitude=longitude,
             date_at=self.target_date,
             photo_spoof_status=auto_status,
             photo_manual_verdict=manual_verdict,
@@ -354,3 +356,26 @@ class DepartmentAttendanceConfirmationLessonDayTests(APITestCase):
         self.assertTrue(response.data["data_available"])
         self.assertFalse(staff_state["waiting"])
         self.assertTrue(staff_state["confirmed"])
+
+    def test_lesson_mark_place_wins_over_later_turnstile(self):
+        ClassLocation.objects.create(
+            name="Поликлиника",
+            address="Микрорайон Шугыла, 340а",
+            latitude=43.2143,
+            longitude=76.7908,
+        )
+        self._create_lesson(hour=6, latitude=43.2143, longitude=76.7908)
+        self._create_staff_attendance()
+
+        response = self.client.get(
+            self.url,
+            {
+                "child_department_id": self.department.id,
+                "date": self.target_date.isoformat(),
+            },
+        )
+
+        self.assertEqual(response.status_code, status.HTTP_200_OK)
+        staff_state = response.data["by_pin_short"]["7777"]
+        self.assertTrue(staff_state["confirmed"])
+        self.assertEqual(staff_state["location_address"], "Микрорайон Шугыла, 340а")

@@ -1573,6 +1573,66 @@ def map_location(request):
         )
 
 
+def _resolve_staff_places(
+    sa_records: list,
+    la_records: list,
+    location_searcher,
+    name_to_address: dict,
+) -> tuple[dict[int, str], dict[int, datetime.datetime]]:
+    """Определяет место и время прихода каждого сотрудника за день.
+
+    Для подтверждения оценок отметка на паре важнее турникета: место берётся по
+    самой ранней LessonAttendance, а StaffAttendance — только если отметки на паре
+    нет или её координаты не попали ни в одну локацию.
+
+    Args:
+        sa_records: Записи StaffAttendance за день (staff_id, first_in, area_name_in).
+        la_records: Записи LessonAttendance за день (staff_id, first_in, latitude, longitude).
+        location_searcher: LocationSearcher для привязки координат к локациям.
+        name_to_address: Словарь название локации -> адрес.
+
+    Returns:
+        tuple: (staff_id -> адрес локации, staff_id -> first_in).
+    """
+    staff_to_location: dict[int, str] = {}
+    staff_first_in: dict[int, datetime.datetime] = {}
+
+    la_by_staff: dict[int, list[dict]] = defaultdict(list)
+    for la in la_records:
+        la_by_staff[la["staff_id"]].append(la)
+    for sid, records in la_by_staff.items():
+        earliest = min(
+            (r for r in records if r.get("first_in")),
+            key=lambda r: r["first_in"],
+            default=None,
+        )
+        if (
+            earliest
+            and location_searcher
+            and earliest.get("latitude") is not None
+            and earliest.get("longitude") is not None
+        ):
+            nearest_name = location_searcher.find_nearest(
+                earliest["latitude"], earliest["longitude"], radius=200
+            )
+            if nearest_name != "Unknown Area" and nearest_name in name_to_address:
+                staff_to_location[sid] = name_to_address[nearest_name]
+                staff_first_in[sid] = earliest["first_in"]
+
+    for sa in sa_records:
+        sid = sa["staff_id"]
+        if sid in staff_to_location:
+            continue
+        addr = utils.resolve_area_address(sa.get("area_name_in"))
+        if addr:
+            staff_to_location[sid] = addr
+        fi = sa.get("first_in")
+        if fi:
+            staff_first_in[sid] = fi
+
+    return staff_to_location, staff_first_in
+
+
 def _build_one_day_confirmation(
     _dept: Optional[models.ChildDepartment],
     target_date: datetime.date,
@@ -1612,17 +1672,13 @@ def _build_one_day_confirmation(
         first_in__isnull=False,
     ).values("staff_id", "first_in", "area_name_in")
     sa_records = list(sa_qs)
-    staff_with_sa = {r["staff_id"] for r in sa_records}
 
     la_qs = models.LessonAttendance.exclude_report_invalid_days(
         models.LessonAttendance.objects.filter(
             staff_id__in=staff_ids,
             date_at=target_date,
         )
-    )
-    la_qs = la_qs.exclude(staff_id__in=staff_with_sa).values(
-        "staff_id", "first_in", "latitude", "longitude"
-    )
+    ).values("staff_id", "first_in", "latitude", "longitude")
     la_records = list(la_qs)
 
     if location_searcher is None or name_to_address is None or address_to_name is None:
@@ -1639,37 +1695,9 @@ def _build_one_day_confirmation(
         name_to_address = {loc["name"]: loc["address"] for loc in class_locations}
         address_to_name = {loc["address"]: loc["name"] for loc in class_locations}
 
-    staff_to_location: dict[int, str] = {}
-    staff_first_in: dict[int, datetime.datetime] = {}
-    for sa in sa_records:
-        addr = utils.resolve_area_address(sa.get("area_name_in"))
-        if addr:
-            staff_to_location[sa["staff_id"]] = addr
-        fi = sa.get("first_in")
-        if fi:
-            staff_first_in[sa["staff_id"]] = fi
-
-    la_by_staff: dict[int, list[dict]] = defaultdict(list)
-    for la in la_records:
-        la_by_staff[la["staff_id"]].append(la)
-    for sid, records in la_by_staff.items():
-        earliest = min(
-            (r for r in records if r.get("first_in")),
-            key=lambda r: r["first_in"],
-            default=None,
-        )
-        if (
-            earliest
-            and location_searcher
-            and earliest.get("latitude") is not None
-            and earliest.get("longitude") is not None
-        ):
-            nearest_name = location_searcher.find_nearest(
-                earliest["latitude"], earliest["longitude"], radius=200
-            )
-            if nearest_name != "Unknown Area" and nearest_name in name_to_address:
-                staff_to_location[sid] = name_to_address[nearest_name]
-                staff_first_in[sid] = earliest["first_in"]
+    staff_to_location, staff_first_in = _resolve_staff_places(
+        sa_records, la_records, location_searcher, name_to_address
+    )
 
     location_counts: dict[str, list[str]] = defaultdict(list)
     for staff in staff_list:
@@ -1784,40 +1812,10 @@ def _build_one_day_from_records(
         Словарь: date, data_available, total, locations, by_pin_short.
     """
     date_str = target_date.strftime("%Y-%m-%d")
-    staff_with_sa = frozenset(r["staff_id"] for r in sa_records if r.get("first_in"))
 
-    staff_to_location: dict[int, str] = {}
-    staff_first_in: dict[int, datetime.datetime] = {}
-    for sa in sa_records:
-        addr = utils.resolve_area_address(sa.get("area_name_in"))
-        if addr:
-            staff_to_location[sa["staff_id"]] = addr
-        fi = sa.get("first_in")
-        if fi:
-            staff_first_in[sa["staff_id"]] = fi
-
-    la_by_staff: dict[int, list[dict]] = defaultdict(list)
-    for la in la_records:
-        if la["staff_id"] not in staff_with_sa:
-            la_by_staff[la["staff_id"]].append(la)
-    for sid, records in la_by_staff.items():
-        earliest = min(
-            (r for r in records if r.get("first_in")),
-            key=lambda r: r["first_in"],
-            default=None,
-        )
-        if (
-            earliest
-            and location_searcher
-            and earliest.get("latitude") is not None
-            and earliest.get("longitude") is not None
-        ):
-            nearest_name = location_searcher.find_nearest(
-                earliest["latitude"], earliest["longitude"], radius=200
-            )
-            if nearest_name != "Unknown Area" and nearest_name in name_to_address:
-                staff_to_location[sid] = name_to_address[nearest_name]
-                staff_first_in[sid] = earliest["first_in"]
+    staff_to_location, staff_first_in = _resolve_staff_places(
+        sa_records, la_records, location_searcher, name_to_address
+    )
 
     location_counts: dict[str, list[str]] = defaultdict(list)
     for staff in staff_list:
