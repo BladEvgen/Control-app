@@ -368,7 +368,7 @@ class BuildingAttendanceReportServiceTests(TestCase):
         self.assertEqual(len(result.daily_rows), 1)
         self.assertEqual(result.daily_rows[0]["students_count"], 1)
 
-    def test_deduplicates_staff_between_sa_and_la_with_sa_priority(self):
+    def test_counts_staff_in_turnstile_building_and_lesson_place(self):
         student = self._create_student("S104S", self.dept_a)
         target_day = datetime.date(2026, 3, 10)
 
@@ -386,8 +386,13 @@ class BuildingAttendanceReportServiceTests(TestCase):
             days_with_data=7,
         )
 
-        self.assertEqual(len(result.daily_rows), 1)
-        self.assertEqual(result.daily_rows[0]["building_address"], ABILAI_ADDRESS)
+        self.assertEqual(
+            sorted(row["building_address"] for row in result.daily_rows),
+            sorted([ABILAI_ADDRESS, TOREKULOVA_ADDRESS]),
+        )
+        for row in result.daily_rows:
+            self.assertEqual(row["students_count"], 1)
+            self.assertEqual(row["day_total_students"], 1)
 
     def test_la_location_fallback_uses_haversine_when_kdtree_radius_misses(self):
         student = self._create_student("S104B", self.dept_a)

@@ -344,7 +344,7 @@ def _collect_daily_and_summary_rows(
         if not sa_records and not la_records:
             continue
 
-        location_name, location_address = _choose_location(
+        places = _choose_locations(
             sa_records=sa_records,
             la_records=la_records,
             address_to_name=address_to_name,
@@ -356,9 +356,10 @@ def _collect_daily_and_summary_rows(
         bucket_key = (event_date, dept_name)
         bucket = daily_bucket[bucket_key]
         bucket["staff_ids"].add(staff_id)
-        bucket["buildings"][(location_name, location_address)].add(staff_id)
         global_day_staff_ids[event_date].add(staff_id)
-        global_location_day_staff[(event_date, location_name, location_address)].add(staff_id)
+        for location_name, location_address in places:
+            bucket["buildings"][(location_name, location_address)].add(staff_id)
+            global_location_day_staff[(event_date, location_name, location_address)].add(staff_id)
 
     daily_rows: list[dict[str, Any]] = []
     summary_acc: dict[tuple[str, str], dict[str, Any]] = defaultdict(
@@ -471,28 +472,38 @@ def _build_location_maps() -> tuple[dict[str, str], list[dict[str, Any]]]:
     return address_to_name, location_points
 
 
-def _choose_location(
+def _choose_locations(
     *,
     sa_records: list[dict[str, Any]],
     la_records: list[dict[str, Any]],
     address_to_name: dict[str, str],
     location_points: list[dict[str, Any]],
     location_searcher: utils.LocationSearcher | None = None,
-) -> tuple[str, str]:
-    sa_address = _resolve_sa_address(sa_records)
-    if sa_address:
-        return (address_to_name.get(sa_address) or sa_address, sa_address)
+) -> list[tuple[str, str]]:
+    """Все места, где сотрудник был за день: корпус по турникету и места каждой пары.
 
-    earliest_la = _pick_earliest_la(la_records)
-    la_address = _resolve_la_address(
-        record=earliest_la,
-        location_points=location_points,
-        location_searcher=location_searcher,
-    )
-    if la_address:
-        return (address_to_name.get(la_address) or la_address, la_address)
+    Турникет не вытесняет отметки на парах: студент, отметившийся в клинике и позже
+    прошедший турникет кампуса, учитывается в обоих местах.
 
-    return (UNKNOWN_LOCATION_NAME, UNKNOWN_LOCATION_NAME)
+    Returns:
+        list[tuple[str, str]]: Пары (название, адрес) без повторов, турникет первым;
+        [(UNKNOWN_LOCATION_NAME, UNKNOWN_LOCATION_NAME)], если ни одно
+        место не распознано.
+    """
+    addresses = [_resolve_sa_address(sa_records)]
+    for record in la_records:
+        addresses.append(
+            _resolve_la_address(
+                record=record,
+                location_points=location_points,
+                location_searcher=location_searcher,
+            )
+        )
+    places = [
+        (address_to_name.get(address) or address, address)
+        for address in dict.fromkeys(a for a in addresses if a)
+    ]
+    return places or [(UNKNOWN_LOCATION_NAME, UNKNOWN_LOCATION_NAME)]
 
 
 def _resolve_sa_address(sa_records: list[dict[str, Any]]) -> Optional[str]:
@@ -505,15 +516,6 @@ def _resolve_sa_address(sa_records: list[dict[str, Any]]) -> Optional[str]:
             if resolved:
                 return resolved
     return None
-
-
-def _pick_earliest_la(la_records: list[dict[str, Any]]) -> Optional[dict[str, Any]]:
-    if not la_records:
-        return None
-    with_time = [record for record in la_records if record.get("first_in") is not None]
-    if with_time:
-        return min(with_time, key=lambda record: record["first_in"])
-    return la_records[0]
 
 
 def _resolve_la_address(
