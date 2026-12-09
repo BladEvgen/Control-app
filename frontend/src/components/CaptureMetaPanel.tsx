@@ -1,4 +1,4 @@
-import React, { useState } from "react";
+import React, { useCallback, useEffect, useState } from "react";
 import apiClient from "../api";
 
 export type CaptureMeta = {
@@ -233,13 +233,10 @@ export const CaptureMetaPanel: React.FC<{
   attendanceId: number;
   className?: string;
 }> = ({ attendanceId, className = "" }) => {
-  const [open, setOpen] = useState(false);
+  const [open, setOpen] = useState(true);
   const [state, setState] = useState<LoadState>({ kind: "idle" });
 
-  const toggle = async () => {
-    const next = !open;
-    setOpen(next);
-    if (!next || state.kind === "ready" || state.kind === "loading") return;
+  const load = useCallback(async () => {
     setState({ kind: "loading" });
     try {
       const response = await apiClient.get<CaptureMetaResponse>(
@@ -249,6 +246,16 @@ export const CaptureMetaPanel: React.FC<{
     } catch {
       setState({ kind: "error" });
     }
+  }, [attendanceId]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const toggle = () => {
+    const next = !open;
+    setOpen(next);
+    if (next && state.kind === "error") void load();
   };
 
   return (

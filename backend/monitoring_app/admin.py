@@ -1,4 +1,5 @@
 import hashlib
+import json
 import logging
 import math
 import os
@@ -38,7 +39,7 @@ from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 from django_admin_geomap import ModelAdmin as GeoModelAdmin
 from unfold.admin import ModelAdmin as UnfoldModelAdmin
-from unfold.admin import TabularInline
+from unfold.admin import StackedInline, TabularInline
 from unfold.sites import UnfoldAdminSite
 
 from django_settings.admin_theme import PALETTE_COOKIE_NAME, palette_choices, selected_palette
@@ -62,6 +63,7 @@ from monitoring_app.models import (
     ClassLocation,
     FileCategory,
     LessonAttendance,
+    LessonAttendanceCaptureMeta,
     ParentDepartment,
     PasswordResetRequestLog,
     PasswordResetToken,
@@ -2132,8 +2134,43 @@ class PhotoEffectiveStatusFilter(SimpleListFilter):
         )
 
 
+class LessonAttendanceCaptureMetaInline(StackedInline):
+    model = LessonAttendanceCaptureMeta
+    extra = 0
+    can_delete = False
+    fields = (
+        ("send_ip", "location_ip"),
+        ("device_id", "clock_skew_seconds"),
+        "photo_sha256",
+        "signals",
+        "data_pretty",
+        "created_at",
+    )
+    readonly_fields = (
+        "send_ip",
+        "location_ip",
+        "device_id",
+        "clock_skew_seconds",
+        "photo_sha256",
+        "signals",
+        "data_pretty",
+        "created_at",
+    )
+
+    @admin.display(description="Метаданные")
+    def data_pretty(self, obj):
+        return format_html(
+            '<pre style="white-space:pre-wrap;max-height:600px;overflow:auto">{}</pre>',
+            json.dumps(obj.data or {}, ensure_ascii=False, indent=2, sort_keys=True),
+        )
+
+    def has_add_permission(self, request, obj=None):
+        return False
+
+
 class LessonAttendanceAdmin(GeoModelAdmin, UnfoldModelAdmin):
     change_list_template = "admin/change_list.html"
+    inlines = (LessonAttendanceCaptureMetaInline,)
     geomap_field_longitude = "id_longitude"
     geomap_field_latitude = "id_latitude"
     geomap_show_map_on_list = False

@@ -554,6 +554,8 @@ def capture_meta_payload(capture: Any) -> Optional[dict[str, Any]]:
     if capture is None:
         return None
     data = capture.data or {}
+    if not (data.get("client") or data.get("server")):
+        return None
     location = data.get("location", {})
     client = data.get("client", {})
     server = data.get("server", {})

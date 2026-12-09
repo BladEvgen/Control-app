@@ -36,6 +36,7 @@ import {
   localDate,
   REPORT_TIME_ZONE,
 } from "../utils/reportDates";
+import { formatDateRu } from "../utils/utils";
 
 const PING_INTERVAL = 15000;
 const PONG_TIMEOUT = 8000;
@@ -3511,6 +3512,7 @@ const PhotoDashboard: React.FC = () => {
                             <span className="font-medium text-gray-700 dark:text-gray-200">
                               Время:
                             </span>{" "}
+                            {formatDateRu(p.attendanceTime)},{" "}
                             {formatTime(p.attendanceTime)}
                           </span>
                         </p>
@@ -3532,6 +3534,7 @@ const PhotoDashboard: React.FC = () => {
                         ) : null}
                         {p.id ? (
                           <CaptureMetaPanel
+                            key={p.id}
                             attendanceId={p.id}
                             className="mt-2 w-full"
                           />

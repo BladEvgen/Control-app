@@ -2702,6 +2702,11 @@ class AttendanceMediaAccessTest(APITestCase):
         self.assertEqual(filled.data["meta"]["cameraLabel"], "OBS Virtual Camera")
         self.assertEqual(filled.data["data"], {"client": {"camera_label": "OBS Virtual Camera"}})
 
+        LessonAttendanceCaptureMeta.objects.filter(attendance=self.lesson).update(
+            data={"analysis": {"width": 337, "height": 600}}
+        )
+        self.assertIsNone(self.client.get(url).data["meta"])
+
         missing = reverse("lesson_attendance_capture_meta", args=[self.lesson.pk + 999])
         self.assertEqual(self.client.get(missing).status_code, 404)
 
