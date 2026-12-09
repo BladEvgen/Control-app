@@ -4,7 +4,7 @@ import json
 import logging
 import os
 import re
-from collections import Counter, defaultdict
+from collections import defaultdict
 from difflib import get_close_matches
 from functools import lru_cache
 from typing import (
@@ -23,7 +23,6 @@ from cryptography.fernet import Fernet
 from django.conf import settings
 from django.contrib.admin import SimpleListFilter
 from django.core.mail import send_mail
-from django.db.models import Count
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
@@ -732,138 +731,69 @@ def generate_map_data(locations, date_at, search_staff_attendance=True, filter_e
     for loc in locations:
         first_location_by_address.setdefault(clean_address(loc.address), loc)
 
-    staff_by_address = defaultdict(int)
-    lesson_attendance_by_address = defaultdict(int)
+    staff_ids_by_address: dict[str, set[int]] = defaultdict(set)
 
     if search_staff_attendance:
         try:
             data_insert_date = attendance_day.sa_date_at(date_at)
-            logger.info(
-                "Начинаем обработку StaffAttendance для даты вставки: %s (дата события: %s)",
-                data_insert_date,
-                date_at,
-            )
-
-            staff_attendances = (
-                models.StaffAttendance.objects.filter(
-                    date_at=data_insert_date,
-                    first_in__isnull=False,
-                    staff__archived_at__isnull=True,
-                )
-                .values("area_name_in")
-                .annotate(count=Count("id"))
-            )
-
-            if not staff_attendances:
-                logger.warning("Нет записей StaffAttendance для даты вставки %s", data_insert_date)
-            else:
-                for attendance in staff_attendances:
-                    area_name_in = attendance.get("area_name_in")
-                    if not area_name_in:
-                        logger.warning(
-                            "Найдена запись StaffAttendance без area_name_in для даты вставки %s",
-                            data_insert_date,
-                        )
-                        continue
-                    address = resolve_area_address(area_name_in)
-                    if address:
-                        comparison_address = clean_address(address)
-                        matched_location = first_location_by_address.get(comparison_address)
-                        if matched_location:
-                            original_address = matched_location.address.strip()
-                            staff_by_address[original_address] += attendance.get("count", 0)
-                        else:
-                            logger.warning(
-                                "Оригинальный адрес для '%s' не найден в ClassLocation",
-                                area_name_in,
-                            )
-                    else:
-                        logger.warning(
-                            "Название зоны '%s' не найдено в AREA_ADDRESS_MAPPING", area_name_in
-                        )
-
-                logger.info("Обработано StaffAttendance: %s", dict(staff_by_address))
-
-            staff_with_attendance_qs = models.StaffAttendance.objects.filter(
+            sa_rows = models.StaffAttendance.objects.filter(
                 date_at=data_insert_date,
                 first_in__isnull=False,
                 staff__archived_at__isnull=True,
-            ).values_list("staff_id", flat=True)
-            staff_with_attendance = list(staff_with_attendance_qs)
-            staff_count = len(staff_with_attendance)
-            logger.info("Количество сотрудников с посещением: %s", staff_count)
-
-            logger.info("Начинаем обработку LessonAttendance для даты: %s", date_at)
-
-            lesson_attendances_qs = models.LessonAttendance.exclude_report_invalid_days(
-                models.LessonAttendance.objects.filter(
-                    date_at=date_at, staff__archived_at__isnull=True
-                )
-            ).exclude(staff_id__in=staff_with_attendance)
-
-            lesson_count = lesson_attendances_qs.count()
-            logger.info("Количество LessonAttendance для обработки: %s", lesson_count)
-
-            if lesson_count > 0:
-                lesson_attendances_list = list(
-                    lesson_attendances_qs.values_list("id", "latitude", "longitude", flat=False)
-                )
-
-                class_locations = list(
-                    models.ClassLocation.objects.only(
-                        "id", "name", "address", "latitude", "longitude"
+            ).values_list("staff_id", "area_name_in")
+            address_by_area: dict[str | None, str | None] = {}
+            for staff_id, area_name_in in sa_rows:
+                if area_name_in not in address_by_area:
+                    address = resolve_area_address(area_name_in) if area_name_in else None
+                    matched_location = (
+                        first_location_by_address.get(clean_address(address)) if address else None
                     )
-                )
-                if not class_locations:
-                    logger.warning("Нет записей ClassLocation.")
-                    return []
-
-                payload = [
-                    {
-                        "name": loc.name,
-                        "address": loc.address,
-                        "latitude": loc.latitude,
-                        "longitude": loc.longitude,
-                    }
-                    for loc in class_locations
-                    if loc.latitude is not None and loc.longitude is not None
-                ]
-                searcher = LocationSearcher(payload)
-                coordinates = []
-                for lesson_id, lesson_lat, lesson_lon in lesson_attendances_list:
-                    if lesson_lat is None or lesson_lon is None:
-                        logger.warning("LessonAttendance %s не имеет координат", lesson_id)
-                        continue
-                    coordinates.append((float(lesson_lat), float(lesson_lon)))
-                nearest_addresses = [
-                    location["address"].strip()
-                    for location in searcher.find_nearest_locations_bulk(
-                        coordinates,
-                        radius=float("inf"),
+                    address_by_area[area_name_in] = (
+                        matched_location.address.strip() if matched_location else None
                     )
-                    if location is not None
-                ]
+                    if matched_location is None:
+                        logger.warning(
+                            "Зона '%s' не сопоставлена с ClassLocation (дата вставки %s)",
+                            area_name_in,
+                            data_insert_date,
+                        )
+                location_address = address_by_area[area_name_in]
+                if location_address:
+                    staff_ids_by_address[location_address].add(staff_id)
 
-                address_counts = Counter(nearest_addresses)
-                lesson_attendance_by_address = defaultdict(int, address_counts)
-
-                logger.info("Обработано LessonAttendance: %s", dict(lesson_attendance_by_address))
-            else:
-                logger.info("Нет записей LessonAttendance для обработки.")
+            la_rows = list(
+                models.LessonAttendance.exclude_report_invalid_days(
+                    models.LessonAttendance.objects.filter(
+                        date_at=date_at,
+                        staff__archived_at__isnull=True,
+                        latitude__isnull=False,
+                        longitude__isnull=False,
+                    )
+                ).values_list("staff_id", "latitude", "longitude")
+            )
+            payload = [
+                {
+                    "name": loc.name,
+                    "address": loc.address,
+                    "latitude": loc.latitude,
+                    "longitude": loc.longitude,
+                }
+                for loc in locations
+                if loc.latitude is not None and loc.longitude is not None
+            ]
+            if la_rows and payload:
+                nearest = LocationSearcher(payload).find_nearest_locations_bulk(
+                    [(float(lat), float(lon)) for _sid, lat, lon in la_rows],
+                    radius=float("inf"),
+                )
+                for row, location in zip(la_rows, nearest):
+                    if location is not None:
+                        staff_ids_by_address[location["address"].strip()].add(row[0])
         except Exception as e:
             logger.exception("Ошибка при обработке данных посещений: %s", e)
             raise
 
-    try:
-        aggregated_data = defaultdict(int)
-        for address, count in staff_by_address.items():
-            aggregated_data[address] += count
-        for address, count in lesson_attendance_by_address.items():
-            aggregated_data[address] += count
-        logger.info("Агрегированные данные: %s", dict(aggregated_data))
-    except Exception as e:
-        logger.exception("Ошибка при агрегации данных: %s", e)
-        raise
+    aggregated_data = {address: len(ids) for address, ids in staff_ids_by_address.items()}
 
     result_list = []
     try:
