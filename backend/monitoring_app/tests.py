@@ -37,7 +37,7 @@ from monitoring_app.admin import (
     StaffAdmin,
     admin_site,
 )
-from monitoring_app.attendance_fetcher import DayResult, compute_day
+from monitoring_app.attendance_fetcher import DayResult, compute_day, tally_devices
 from monitoring_app.cache_conf import Cache
 from monitoring_app.capture_meta import build_signals, capture_meta_fields, normalize_capture_meta
 from monitoring_app.consumers import (
@@ -63,6 +63,7 @@ from monitoring_app.models import (
     Staff,
     StaffAttendance,
 )
+from monitoring_app.services import device_check
 from monitoring_app.shared_points import rebuild_shared_point_chains
 from monitoring_app.views import get_staff_detail
 
@@ -4792,6 +4793,7 @@ class StaffSyncApiTest(APITestCase):
         builder.refresh_from_db()
         self.assertEqual(builder.department_id, "10030")
 
+
 class AreaFamilyTests(SimpleTestCase):
     def test_skud_area_names_resolve_to_buildings(self):
         expected = {
@@ -4812,3 +4814,85 @@ class AreaFamilyTests(SimpleTestCase):
         for area in ("АБЫЛАЙХАНА", "ТОР5Этаж", "КАРАСАЙ", "", None):
             self.assertFalse(utils.is_lift_terminal(area), area)
 
+
+@override_settings(
+    ATTENDANCE_EXIT_DEVICE_SNS=frozenset({"OUT1", "SWAPPED"}),
+    ATTENDANCE_TURNSTILE_DEVICE_SNS=frozenset({"IN1", "OUT1", "SWAPPED", "GONE"}),
+    ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS=frozenset(),
+    ATTENDANCE_REENTRY_DEVICE_SNS=frozenset(),
+    ATTENDANCE_API_TERMINAL_POOLS={"karasai": {"entry": [{"devSn": "LIFT", "areaName": "лифт"}]}},
+)
+class SkudDeviceCheckTests(TestCase):
+    NEW = "BDY1244900009"
+
+    @staticmethod
+    def _stats(events, first, last, area="КАРАСАЙ"):
+        return {"events": events, "first": first, "last": last, "area": area}
+
+    def _devices(self):
+        return {
+            "IN1": self._stats(3000, 900, 10),
+            "OUT1": self._stats(2500, 10, 880),
+            "SWAPPED": self._stats(1500, 870, 16),  # настроен выходом, а это вход
+            self.NEW: self._stats(1800, 16, 835),  # нет в настройках
+            "LIFT": self._stats(200, 0, 0, "лифт 1"),
+            "RARE": self._stats(5, 0, 0),
+        }
+
+    def test_tally_devices_counts_first_and_last_per_staff_day(self):
+        day = [
+            {"devSn": "OUT1", "eventTime": "2026-12-10 18:00:00", "areaName": "КАРАСАЙ"},
+            {"devSn": "IN1", "eventTime": "2026-12-10 08:00:00", "areaName": "КАРАСАЙ"},
+            {"devSn": "LIFT", "eventTime": "2026-12-10 09:00:00", "areaName": "лифт 1"},
+        ]
+        devices: Dict[str, Dict[str, Any]] = {}
+        tally_devices(day + [{"devSn": "IN1", "eventTime": "2026-12-10 08:01:00"}], [day], devices)
+        self.assertEqual(devices["IN1"], {"events": 2, "first": 1, "last": 0, "area": "КАРАСАЙ"})
+        self.assertEqual(devices["OUT1"]["last"], 1)
+        self.assertEqual((devices["LIFT"]["first"], devices["LIFT"]["last"]), (0, 0))
+
+    def test_finds_new_swapped_and_silent_devices(self):
+        issues, exit_sns, turnstile_sns = device_check.check_devices(self._devices())
+        self.assertEqual(
+            sorted((issue.kind, issue.sn) for issue in issues),
+            [("new", self.NEW), ("silent", "GONE"), ("swap", "SWAPPED")],
+        )
+        self.assertEqual(exit_sns, [self.NEW, "OUT1"])
+        self.assertEqual(turnstile_sns, [self.NEW, "IN1", "OUT1", "SWAPPED"])
+
+    def test_quiet_day_does_not_report_silent_devices(self):
+        quiet = {"IN1": self._stats(300, 90, 1), "OUT1": self._stats(300, 1, 90)}
+        self.assertEqual(device_check.check_devices(quiet)[0], [])
+
+    def test_mask_keeps_serials_apart(self):
+        others = {"CJKT195160026", "CJKT214260026", "BDY1244900009"}
+        self.assertEqual(device_check.mask("BDY1244900009", others), "BDY…0009")
+        self.assertEqual(device_check.mask("CJKT195160026", others), "CJK…160026")
+        self.assertEqual(device_check.mask("CJKT214260026", others), "CJK…260026")
+        self.assertEqual(device_check.mask("SHORT"), "…")
+
+    def test_mail_goes_once_to_superusers_with_email_and_hides_serials(self):
+        from django.core import mail
+
+        User.objects.create_superuser("boss", "boss@example.com", "x")
+        User.objects.create_superuser("nomail", "", "x")
+        User.objects.create_user("staff", "staff@example.com", "x", is_staff=True)
+        cache.clear()
+        summary = {"devices": self._devices(), "source_date": "2026-12-10", "failed_chunks": []}
+
+        self.assertTrue(device_check.notify_device_changes(summary))
+        self.assertFalse(device_check.notify_device_changes(summary))
+        self.assertFalse(device_check.notify_device_changes({**summary, "failed_chunks": ["x"]}))
+        self.assertEqual(len(mail.outbox), 1)
+        self.assertEqual(mail.outbox[0].to, ["boss@example.com"])
+        message = mail.outbox[0]
+        html = str(message.alternatives[0][0])  # type: ignore[attr-defined]
+        self.assertEqual(str(message.subject), "СКУД 10.12.2026: изменились устройства (3)")
+        self.assertIn("Новые устройства (1):\n1. BDY…0009, Карасай: выход", str(message.body))
+        self.assertIn("BDY…0009", html)
+        self.assertIn("Новые устройства", html)
+        self.assertIn("#dbeafe", html)  # метка «выход»
+        for part in (str(message.subject), str(message.body), html):
+            self.assertNotIn(self.NEW, part)
+            self.assertNotIn("—", part)
+            self.assertNotIn("2026-12-10", part)

@@ -432,6 +432,37 @@ def compute_day(
     )
 
 
+def tally_devices(
+    events: Iterable[Dict[str, Any]],
+    staff_days: Iterable[List[Dict[str, Any]]],
+    devices: Dict[str, Dict[str, Any]],
+) -> None:
+    """Копит по devSn число событий и сколько раз устройство было первым/последним
+    проходом сотрудника за день по этому видно вход это или выход.
+
+    Args:
+        events: Все события куска (включая студентов и гостей).
+        staff_days: События сотрудников, сгруппированные по (сотрудник, день).
+        devices: {devSn: {"events", "first", "last", "area"}}; дополняется на месте.
+    """
+
+    def slot(sn: str) -> Dict[str, Any]:
+        return devices.setdefault(sn, {"events": 0, "first": 0, "last": 0, "area": ""})
+
+    for ev in events:
+        sn = (ev.get("devSn") or "").strip()
+        if sn:
+            d = slot(sn)
+            d["events"] += 1
+            d["area"] = d["area"] or (ev.get("areaName") or "").strip()
+    time_of = itemgetter("eventTime")
+    for day_events in staff_days:
+        timed = [ev for ev in day_events if ev.get("devSn") and ev.get("eventTime")]
+        if len(timed) >= 2:
+            slot(min(timed, key=time_of)["devSn"].strip())["first"] += 1
+            slot(max(timed, key=time_of)["devSn"].strip())["last"] += 1
+
+
 def _to_db_datetime(value: Optional[dt]) -> Optional[str]:
     """Переводит время в формат, в котором БД хранит DATETIME при USE_TZ.
 
@@ -850,6 +881,7 @@ class AsyncAttendanceFetcher:
         totals = {"created_records": 0, "updated_records": 0}
         errors: List[Dict[str, Any]] = []
         failed_chunks: List[str] = []
+        devices: Dict[str, Dict[str, Any]] = {}
         logger.info(
             "Attendance sync %s..%s: %d staff, chunk_days=%d, mode=%s",
             start_day,
@@ -881,6 +913,7 @@ class AsyncAttendanceFetcher:
                     if staff_id is not None:
                         grouped[(staff_id, str(ev.get("eventTime", ""))[:10])].append(ev)
                 staff_with_events.update(staff_id for staff_id, _ in grouped)
+                tally_devices(events, grouped.values(), devices)
 
                 days: Dict[date, Dict[int, DayResult]] = {}
                 day = chunk_start
@@ -933,10 +966,11 @@ class AsyncAttendanceFetcher:
             "failed_pins": sorted(staff_ids) if failed_chunks else [],
             "failed_chunks": failed_chunks,
             "errors": errors,
+            "devices": devices,
         }
         logger.info(
             "Attendance sync summary: %s",
-            {k: v for k, v in summary.items() if k not in ("failed_pins", "errors")},
+            {k: v for k, v in summary.items() if k not in ("failed_pins", "errors", "devices")},
         )
         return summary
 

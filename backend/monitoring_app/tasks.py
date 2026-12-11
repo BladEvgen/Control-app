@@ -357,6 +357,12 @@ def get_all_attendance_task(days=None):
             )
         except Exception as e:
             logger.warning("get_all_attendance_task: warmup_cache failed: %s", e)
+    try:
+        from monitoring_app.services.device_check import notify_device_changes
+
+        notify_device_changes(summary)
+    except Exception:
+        logger.exception("get_all_attendance_task: SKUD device check failed")
     return summary
 
 
