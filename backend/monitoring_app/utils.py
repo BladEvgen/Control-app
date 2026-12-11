@@ -140,6 +140,8 @@ ALIASES: dict[str, str] = {
     "торекулов": "torekulova",
     "торекулва": "torekulova",
     "торекулва турникет": "torekulova",
+    "торлифт": "torekulova",
+    "тор5этаж": "torekulova",
     "karasai": "karasai",
     "карасай": "karasai",
     "карасай батыр": "karasai",
@@ -158,7 +160,7 @@ _RX_TOREKULOVA = re.compile(r"торекулов\w*", re.IGNORECASE)
 
 _RX_KARASAI = re.compile(r"карасай", re.IGNORECASE)
 
-_RX_LIFT = re.compile(r"\bлифт[\s\-]*\d+\b|\bлифты?\b|\bлифт\w*\b", re.IGNORECASE)
+_RX_LIFT = re.compile(r"лифт", re.IGNORECASE)
 
 
 def is_lift_terminal(area_name: str | None) -> bool:

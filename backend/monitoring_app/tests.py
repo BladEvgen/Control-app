@@ -4791,3 +4791,24 @@ class StaffSyncApiTest(APITestCase):
         self.assertFalse(ChildDepartment.objects.filter(id__in=["31", "10002"]).exists())
         builder.refresh_from_db()
         self.assertEqual(builder.department_id, "10030")
+
+class AreaFamilyTests(SimpleTestCase):
+    def test_skud_area_names_resolve_to_buildings(self):
+        expected = {
+            "АБЫЛАЙХАНА": "abilai",
+            "ЦОС": "abilai",
+            "лифт 2": "abilai",
+            "ТОРЕКУЛОВА": "torekulova",
+            "ТОРлифт": "torekulova",
+            "ТОР5Этаж": "torekulova",
+            "КАРАСАЙ": "karasai",
+        }
+        for area, family in expected.items():
+            self.assertEqual(utils.resolve_area_family(area), family, area)
+
+    def test_lift_terminals(self):
+        for area in ("лифт 1", "ТОРлифт", "Лифтовые с 1 по 7"):
+            self.assertTrue(utils.is_lift_terminal(area), area)
+        for area in ("АБЫЛАЙХАНА", "ТОР5Этаж", "КАРАСАЙ", "", None):
+            self.assertFalse(utils.is_lift_terminal(area), area)
+
