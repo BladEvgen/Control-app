@@ -1223,6 +1223,7 @@ class LessonAttendanceCaptureMeta(models.Model):
 class SharedPointChain(models.Model):
     if TYPE_CHECKING:
         id: int
+        marks: "models.Manager[SharedPointChainMark]"
 
     date_at = models.DateField("День", db_index=True)
     tutor_id = models.IntegerField("Id преподавателя")

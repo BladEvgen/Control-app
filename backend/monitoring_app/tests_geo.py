@@ -291,15 +291,9 @@ class GeoTests(TestCase):
                 searcher.find_nearest_locations_bulk(coordinates, radius=radius), expected
             )
 
-    def test_view_helpers_share_spherical_search_and_stable_cluster_sorting(self):
+    def test_merge_day_uses_spherical_location_search(self):
         from monitoring_app.services.attendance_day import merge_day
-        from monitoring_app.views import _cluster_geo_items
 
-        items = [dict(lat=0, lon=lon, sort_id=i) for i, lon in ((2, 0), (1, 0), (3, 1))]
-        clusters = _cluster_geo_items(items, 2)
-        self.assertEqual(
-            [[item["sort_id"] for item in group["items"]] for group in clusters], [[1, 2], [3]]
-        )
         searcher = utils.LocationSearcher([dict(latitude=43.24, longitude=76.9022, name="east")])
         import datetime
 

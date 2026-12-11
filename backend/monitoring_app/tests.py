@@ -968,7 +968,7 @@ class SharedPointsDashboardTest(TestCase):
         consumer = SharedPointsConsumer.as_asgi()
 
         async def app(scope, receive, send):
-            return await consumer({**scope, "user": user}, receive, send)
+            return await consumer(cast(Any, {**scope, "user": user}), receive, send)
 
         return WebsocketCommunicator(app, "/ws/shared-points/")
 
@@ -2478,7 +2478,7 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
         first = self._create_staff("3801", department)
         second = self._create_staff("3802", department)
         day = date(2026, 3, 17)
-        point = {"latitude": 43.2103386, "longitude": 71.9496918}
+        point: Dict[str, Any] = {"latitude": 43.2103386, "longitude": 71.9496918}
         kept = self._create_lesson(first, day, hour=9, **point)
         self._create_lesson(first, day, hour=9, second=25, **point)
         self._create_lesson(first, day, hour=9, second=50, **point)
@@ -2489,16 +2489,17 @@ class SuspiciousLocationPatternsApiTest(APITestCase):
 
         chain = SharedPointChain.objects.get()
         self.assertEqual((chain.people_count, chain.marks_count), (2, 2))
+        marks = list(chain.marks.all())
         self.assertEqual(
-            [(mark.attendance_id, mark.gap_seconds) for mark in chain.marks.all()],
-            [(kept.id, None), (chain.marks.last().attendance_id, 360)],
+            [(mark.attendance_id, mark.gap_seconds) for mark in marks],
+            [(kept.id, None), (marks[-1].attendance_id, 360)],
         )
 
     def test_long_break_starts_a_new_chain(self):
         department = self._create_department("D-BREAK")
         people = [self._create_staff(str(3900 + index), department) for index in range(5)]
         day = date(2026, 3, 17)
-        point = {"latitude": 43.2431221, "longitude": 71.932869}
+        point: Dict[str, Any] = {"latitude": 43.2431221, "longitude": 71.932869}
         for person, (hour, minute) in zip(people, ((9, 0), (9, 5), (11, 0), (11, 4), (13, 0))):
             self._create_lesson(person, day, hour=hour, minute=minute, **point)
 
