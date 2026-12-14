@@ -8,7 +8,12 @@
        нестабилен, и события на стыках теряются или дублируются.
     2. События без дублей (по id) раскладываются одним проходом по корзинам
        (сотрудник, дата). Чужие PIN (студенты, гости) отбрасываются.
-    3. Для каждой корзины compute_day:
+    3. Роли устройств (вход, выход, внутреннее) не настраиваются, а выводятся из событий:
+       турникет — первый или последний проход дня для заметной доли своих событий,
+       лифт или внутренний терминал — почти никогда. Направление — по тому, чего больше:
+       первых или последних проходов. Выученные роли копятся в AttendanceSettings.device_roles,
+       и новые турникеты после замены начинают считаться со своей первой рабочей выгрузки.
+    4. Для каждой корзины compute_day:
         - сортирует события и схлопывает повторные проходы через одно устройство
           в пределах ATTENDANCE_REPEAT_TAP_SECONDS (двойное прикладывание карты);
         - обратным проходом запоминает для каждого события следующее другое устройство
@@ -19,10 +24,10 @@
           "all" (все устройства) и "turnstile" (только турникеты; единственный проход
           через турникет даёт только приход или только уход — по его направлению);
         - собирает area_sequence — историю перемещений по всем устройствам.
-    4. Строки пишутся одним upsert (INSERT … ON DUPLICATE KEY UPDATE). В отчётные колонки
+    5. Строки пишутся одним upsert (INSERT … ON DUPLICATE KEY UPDATE). В отчётные колонки
        идёт вариант режима AttendanceSettings.turnstile_only, оба варианта сохраняются
        в report_variants. Смена режима — apply_report_mode(): один UPDATE внутри БД.
-    5. Если API ответил ошибкой, кусок дней не пишется целиком (частичных дней не бывает).
+    6. Если API ответил ошибкой, кусок дней не пишется целиком (частичных дней не бывает).
 
 Сложность (E — событий за период, N — сотрудников, R — записей, k — событий
 сотрудника за день, P = 1000 — размер страницы API):
@@ -136,14 +141,74 @@ def _shorten_payload(payload: str, max_len: int = MAX_RESPONSE_BODY_PREVIEW_LEN)
     return f"{one_line_payload[:max_len]}..."
 
 
+TURNSTILE_ROLES = ("entry", "exit")
+ROLE_MIN_BOUNDARY_SHARE = 0.3
+ROLE_MIN_VOTES = 20
+
+
+def classify_device(stats: Dict[str, Any]) -> Optional[str]:
+    """Роль устройства по счётчикам tally_devices. O(1).
+
+    Returns:
+        "entry", "exit", "inner" или None, если данных мало для вывода.
+    """
+    votes = stats["first"] + stats["last"]
+    staff_events = stats.get("staff_events", 0)
+    if votes < ROLE_MIN_VOTES or not staff_events:
+        return None
+    if votes / staff_events < ROLE_MIN_BOUNDARY_SHARE:
+        return "inner"
+    return "entry" if stats["first"] >= stats["last"] else "exit"
+
+
+def merge_device_roles(
+    stored: Dict[str, Dict[str, Any]], devices: Dict[str, Dict[str, Any]], last_day: date
+) -> Tuple[Dict[str, Dict[str, Any]], List[Dict[str, Any]]]:
+    """Дополняет выученные роли устройствами выгрузки. O(устройств).
+
+    Роль меняется, только если данных достаточно и выгрузка не старше той, по которой
+    роль выучена: перевыгрузка истории не откатывает роль устройства к прошлой.
+
+    Args:
+        stored: {devSn: {"role", "area", "seen", "learned"}} из AttendanceSettings.device_roles.
+        devices: Счётчики tally_devices за выгрузку.
+        last_day: Последний рабочий день выгрузки.
+
+    Returns:
+        (новые роли, изменения турникетов [{"kind": "new"|"swap", "sn", "area", "role", "was"}]).
+    """
+    day = last_day.isoformat()
+    roles = {sn: dict(info) for sn, info in stored.items()}
+    changes: List[Dict[str, Any]] = []
+    for sn, stats in sorted(devices.items()):
+        info = roles.setdefault(sn, {"role": None})
+        info["area"] = stats.get("area") or info.get("area") or ""
+        info["seen"] = max(info.get("seen") or "", day)
+        role, was = classify_device(stats), info.get("role")
+        if role is None or role == was or (info.get("learned") or "") > day:
+            continue
+        info["role"], info["learned"] = role, day
+        if was in TURNSTILE_ROLES or role in TURNSTILE_ROLES:
+            kind = "swap" if was in TURNSTILE_ROLES else "new"
+            changes.append({"kind": kind, "sn": sn, "area": info["area"], "role": role, "was": was})
+    return roles, changes
+
+
+def save_device_roles(roles: Dict[str, Dict[str, Any]]) -> None:
+    """Сохраняет выученные роли устройств одним UPDATE."""
+    models.AttendanceSettings.load()
+    models.AttendanceSettings.objects.filter(pk=1).update(device_roles=roles)
+
+
 @dataclass(frozen=True)
 class DeviceRules:
-    """Классы устройств СКУД и пороги из настроек; собирается один раз на выгрузку.
+    """Классы устройств СКУД и пороги; собирается один раз на кусок выгрузки.
 
     Attributes:
-        exit: Устройства выхода (ATTENDANCE_EXIT_DEVICE_SNS).
+        exit: Устройства выхода: выученные турникеты выхода и мост ЦОС.
         ambiguous_exit: Выходы, которые могут быть переходом (мост ЦОС).
-        reentry: Устройства повторного входа, подтверждающие переход через мост.
+        reentry: Повторный вход, подтверждающий переход через мост: входные турникеты
+            и ATTENDANCE_REENTRY_DEVICE_SNS (вход в ЦОС, он не турникет).
         turnstile: Турникеты — единственный источник для режима «только турникеты».
         grace: Окно, в котором повторный вход превращает мост в переход.
         repeat_tap: Окно, в котором повторный проход через то же устройство
@@ -158,8 +223,16 @@ class DeviceRules:
     repeat_tap: timedelta
 
     @classmethod
-    def from_settings(cls) -> "DeviceRules":
-        """Собирает правила из django.conf.settings.
+    def current(cls) -> "DeviceRules":
+        """Правила по ролям, выученным в AttendanceSettings.device_roles."""
+        return cls.from_roles(models.AttendanceSettings.load().device_roles or {})
+
+    @classmethod
+    def from_roles(cls, roles: Dict[str, Dict[str, Any]]) -> "DeviceRules":
+        """Собирает правила из выученных ролей и настроек моста ЦОС.
+
+        Args:
+            roles: {devSn: {"role": "entry"|"exit"|"inner"|None, ...}}.
 
         Returns:
             DeviceRules с множествами devSn и порогами; некорректные числовые
@@ -172,11 +245,16 @@ class DeviceRules:
             except (TypeError, ValueError):
                 return default
 
+        def with_role(role: str) -> frozenset:
+            return frozenset(sn for sn, info in roles.items() if info.get("role") == role)
+
+        ambiguous = frozenset(getattr(settings, "ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS", ()))
+        entry, exit_ = with_role("entry"), with_role("exit")
         return cls(
-            exit=frozenset(getattr(settings, "ATTENDANCE_EXIT_DEVICE_SNS", ())),
-            ambiguous_exit=frozenset(getattr(settings, "ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS", ())),
-            reentry=frozenset(getattr(settings, "ATTENDANCE_REENTRY_DEVICE_SNS", ())),
-            turnstile=frozenset(getattr(settings, "ATTENDANCE_TURNSTILE_DEVICE_SNS", ())),
+            exit=exit_ | ambiguous,
+            ambiguous_exit=ambiguous,
+            reentry=entry | frozenset(getattr(settings, "ATTENDANCE_REENTRY_DEVICE_SNS", ())),
+            turnstile=entry | exit_,
             grace=timedelta(
                 minutes=non_negative_int("ATTENDANCE_AMBIGUOUS_EXIT_GRACE_MINUTES", 45)
             ),
@@ -388,14 +466,14 @@ def compute_day(
 
     Args:
         events: Сырые события API СКУД за один день одного сотрудника.
-        rules: Классы устройств; по умолчанию DeviceRules.from_settings().
+        rules: Классы устройств; по умолчанию DeviceRules.current().
         tz: Таймзона eventTime; по умолчанию таймзона проекта.
 
     Returns:
         DayResult с вариантами "all" и "turnstile", area_sequence и счётчиками.
         Сложность O(k log k), где k — число событий.
     """
-    rules = rules or DeviceRules.from_settings()
+    rules = rules or DeviceRules.current()
     parsed, parse_errors = _parse_events(events, tz or timezone.get_default_timezone())
     kept = _kept_indices(parsed, rules.repeat_tap)
     kept_events = [parsed[i] for i in kept]
@@ -443,11 +521,14 @@ def tally_devices(
     Args:
         events: Все события куска (включая студентов и гостей).
         staff_days: События сотрудников, сгруппированные по (сотрудник, день).
-        devices: {devSn: {"events", "first", "last", "area"}}; дополняется на месте.
+        devices: {devSn: {"events", "staff_events", "first", "last", "area"}};
+            дополняется на месте.
     """
 
     def slot(sn: str) -> Dict[str, Any]:
-        return devices.setdefault(sn, {"events": 0, "first": 0, "last": 0, "area": ""})
+        return devices.setdefault(
+            sn, {"events": 0, "staff_events": 0, "first": 0, "last": 0, "area": ""}
+        )
 
     for ev in events:
         sn = (ev.get("devSn") or "").strip()
@@ -458,6 +539,8 @@ def tally_devices(
     time_of = itemgetter("eventTime")
     for day_events in staff_days:
         timed = [ev for ev in day_events if ev.get("devSn") and ev.get("eventTime")]
+        for ev in timed:
+            slot(ev["devSn"].strip())["staff_events"] += 1
         if len(timed) >= 2:
             slot(min(timed, key=time_of)["devSn"].strip())["first"] += 1
             slot(max(timed, key=time_of)["devSn"].strip())["last"] += 1
@@ -872,9 +955,13 @@ class AsyncAttendanceFetcher:
             await database_sync_to_async(list)(staff_qs.values_list("pin", "id"))
         )
         mode = await database_sync_to_async(models.AttendanceSettings.report_mode)()
-        rules = DeviceRules.from_settings()
+        stored_roles = await database_sync_to_async(
+            lambda: models.AttendanceSettings.load().device_roles or {}
+        )()
+        roles = stored_roles
+        device_changes: List[Dict[str, Any]] = []
         tz = timezone.get_default_timezone()
-        empty_day = compute_day((), rules, tz)
+        empty_day = compute_day((), DeviceRules.from_roles(roles), tz)
 
         stats = {"event_time_parse_errors": 0, **_zero_stats()}
         staff_with_events: set = set()
@@ -914,6 +1001,9 @@ class AsyncAttendanceFetcher:
                         grouped[(staff_id, str(ev.get("eventTime", ""))[:10])].append(ev)
                 staff_with_events.update(staff_id for staff_id, _ in grouped)
                 tally_devices(events, grouped.values(), devices)
+                roles, changes = merge_device_roles(roles, devices, chunk_end)
+                device_changes += changes
+                rules = DeviceRules.from_roles(roles)
 
                 days: Dict[date, Dict[int, DayResult]] = {}
                 day = chunk_start
@@ -950,6 +1040,8 @@ class AsyncAttendanceFetcher:
                 )
                 chunk_start = chunk_end + timedelta(days=1)
 
+        if roles != stored_roles:
+            await database_sync_to_async(save_device_roles)(roles)
         if totals["created_records"] or totals["updated_records"]:
             await database_sync_to_async(invalidate_staff_attendance_caches)(
                 touched_staff_ids, touched_days
@@ -967,6 +1059,7 @@ class AsyncAttendanceFetcher:
             "failed_chunks": failed_chunks,
             "errors": errors,
             "devices": devices,
+            "device_changes": device_changes,
         }
         logger.info(
             "Attendance sync summary: %s",

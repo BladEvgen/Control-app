@@ -717,6 +717,21 @@ class DataImportApiTests(TestCase):
         self.assertEqual(response["Location"], "/app/import")
 
 
+def seed_device_roles():
+    """Роли турникетов Абылайхана, как их выучила бы выгрузка."""
+    from monitoring_app.models import AttendanceSettings
+
+    AttendanceSettings.objects.update_or_create(
+        pk=1,
+        defaults={
+            "device_roles": {
+                "CN3R230260002": {"role": "entry", "learned": "2026-12-31"},
+                "CN3R230260001": {"role": "exit", "learned": "2026-12-31"},
+            }
+        },
+    )
+
+
 class AttendanceFetcherAggregationTests(TestCase):
     """Новый путь фетчера: агрегация на лету + запись по id-картам."""
 
@@ -732,6 +747,7 @@ class AttendanceFetcherAggregationTests(TestCase):
             department_id="1",
             archived_at=timezone.now(),
         )
+        seed_device_roles()
 
     def test_archived_pins_are_not_fetched(self):
         from monitoring_app import models as m
@@ -996,6 +1012,7 @@ class AttendanceSyncRangeTests(TransactionTestCase):
         from monitoring_app.models import AttendanceSettings
 
         AttendanceSettings.load()
+        seed_device_roles()
         ChildDepartment.objects.create(id="1", name="КРМУ")
         self.staff = Staff.objects.create(
             pin="T900300T", name="Тестбек", surname="Тестбеков", department_id="1"

@@ -72,25 +72,13 @@ def _jwt_lifetime_minutes(env_name: str, debug_minutes: int, prod_minutes: int) 
 
 # Посещаемость
 DAYS = 1
-# Серийные номера устройств выхода из здания (devSn из API СКУД)
-ATTENDANCE_EXIT_DEVICE_SNS = _csv_env_frozenset(
-    "ATTENDANCE_EXIT_DEVICE_SNS",
-    "BDY1244900009,QJT3244400440,CN3R230260001,CN3R230260016,CN3R230260009",
-)
 ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS = _csv_env_frozenset(
     "ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS",
     "QJT3244400440",
 )
 ATTENDANCE_REENTRY_DEVICE_SNS = _csv_env_frozenset(
     "ATTENDANCE_REENTRY_DEVICE_SNS",
-    "COVS222560013,CN3R230260010,CN3R230260002,CN3R230260003",
-)
-# Турникеты (Абылайхана, Торекулова, Карасай): в режиме «только турникеты»
-# (AttendanceSettings.turnstile_only) отчётные first_in/last_out/время берутся только с них.
-ATTENDANCE_TURNSTILE_DEVICE_SNS = _csv_env_frozenset(
-    "ATTENDANCE_TURNSTILE_DEVICE_SNS",
-    "CN3R230260001,CN3R230260002,CN3R230260003,CN3R230260005,CN3R230260009,"
-    "CN3R230260010,CN3R230260015,CN3R230260016,BDY1244900009,BDY1244900016",
+    "COVS222560013",
 )
 # Повторный проход через то же устройство в пределах N секунд — двойное прикладывание
 # карты, а не новое движение (иначе 07:05 + 07:06 на турникете = «вошёл и вышел»).

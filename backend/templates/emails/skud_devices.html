@@ -11,7 +11,7 @@
 </head>
 <body style="margin:0;padding:0;background-color:#f1f5f9;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
 <div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:#f1f5f9;">
-Сверка за {{ day }}: расхождений {{ total }}.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;
+Выгрузка за {{ day }}: изменений {{ total }}.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;
 </div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f1f5f9" style="background-color:#f1f5f9;">
 <tr>
@@ -24,7 +24,7 @@
 <td bgcolor="#1e293b" style="background-color:#1e293b;border-top:4px solid #f59e0b;border-radius:8px 8px 0 0;padding:24px 28px;font-family:{{ font }};">
 <p style="margin:0 0 8px 0;font-size:12px;line-height:16px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:#94a3b8;">Мониторинг КРМУ · СКУД</p>
 <h1 style="margin:0;font-size:22px;line-height:28px;font-weight:700;color:#ffffff;">Устройства СКУД изменились</h1>
-<p style="margin:8px 0 0 0;font-size:15px;line-height:22px;color:#cbd5e1;">Сверка за {{ day }}</p>
+<p style="margin:8px 0 0 0;font-size:15px;line-height:22px;color:#cbd5e1;">Выгрузка за {{ day }}</p>
 </td>
 </tr>
 
@@ -68,25 +68,25 @@
 </td>
 </tr>
 
-<!-- Что сделать -->
+<!-- Что дальше -->
 <tr>
 <td bgcolor="#ffffff" style="background-color:#ffffff;padding:24px 28px 28px 28px;font-family:{{ font }};">
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
 <tr>
 <td bgcolor="#f8fafc" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-left:4px solid #1e293b;padding:16px 18px;">
-<p style="margin:0 0 10px 0;font-size:12px;line-height:16px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#1e293b;">Что сделать</p>
+<p style="margin:0 0 10px 0;font-size:12px;line-height:16px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#1e293b;">Что дальше</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
 <tr>
 <td width="22" valign="top" style="width:22px;padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#1e293b;">1.</td>
-<td valign="top" style="padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Откройте на сервере <span style="font-family:{{ mono }};color:#0f172a;">logs/app.log</span> и найдите строку «SKUD devices differ from settings». Там полные серийники и готовые строки .env.</td>
+<td valign="top" style="padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Ничего настраивать не нужно: роли устройств уже применены, приход и уход с этой выгрузки считаются по ним.</td>
 </tr>
 <tr>
 <td width="22" valign="top" style="width:22px;padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#1e293b;">2.</td>
-<td valign="top" style="padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Обновите .env и пулы терминалов по зданиям.</td>
+<td valign="top" style="padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Если замену не ожидали, проверьте турникеты на месте. Полные серийники лежат в <span style="font-family:{{ mono }};color:#0f172a;">logs/app.log</span>, строка «SKUD devices changed».</td>
 </tr>
 <tr>
 <td width="22" valign="top" style="width:22px;padding:0;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#1e293b;">3.</td>
-<td valign="top" style="padding:0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Перезапустите сервисы и перевыгрузите дни после замены устройств.</td>
+<td valign="top" style="padding:0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Если устройство сменили в выходные, перевыгрузите дни замены: <span style="font-family:{{ mono }};color:#0f172a;">manage.py refetch_attendance --from ГГГГ-ММ-ДД --to ГГГГ-ММ-ДД</span>.</td>
 </tr>
 </table>
 </td>
@@ -98,7 +98,7 @@
 <!-- Подвал -->
 <tr>
 <td bgcolor="#f8fafc" style="background-color:#f8fafc;border-top:1px solid #e2e8f0;border-radius:0 0 8px 8px;padding:16px 28px;font-family:{{ font }};">
-<p style="margin:0;font-size:12px;line-height:18px;color:#64748b;">Письмо отправлено автоматически после ночной выгрузки посещаемости. Серийники сокращены. Те же расхождения придут повторно не раньше чем через неделю.</p>
+<p style="margin:0;font-size:12px;line-height:18px;color:#64748b;">Письмо отправлено автоматически после ночной выгрузки посещаемости. Серийники сокращены. Те же изменения придут повторно не раньше чем через неделю.</p>
 </td>
 </tr>
 

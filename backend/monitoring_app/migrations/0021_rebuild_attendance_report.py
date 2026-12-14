@@ -7,7 +7,7 @@ area_sequence хранит только HH:MM: секунды берутся и�
 
 from datetime import timedelta
 
-from django.db import migrations
+from django.db import DatabaseError, migrations
 
 BATCH = 1000
 
@@ -43,7 +43,6 @@ def rebuild(apps, schema_editor):
     model = apps.get_model("monitoring_app", "StaffAttendance")
     settings_row = apps.get_model("monitoring_app", "AttendanceSettings").objects.first()
     mode = "all" if settings_row and not settings_row.turnstile_only else "turnstile"
-    rules = DeviceRules.from_settings()
     fields = [*REPORT_FIELDS, "report_variants", "area_sequence"]
     pending, done = [], 0
 
@@ -52,6 +51,12 @@ def rebuild(apps, schema_editor):
         .exclude(area_sequence__isnull=True)
         .only("id", "date_at", "area_sequence", "report_variants", *REPORT_FIELDS)
     )
+    if not qs.exists():
+        return
+    try:
+        rules = DeviceRules.current()
+    except DatabaseError:  # колонку device_roles добавляет 0030
+        rules = DeviceRules.from_roles({})
     for row in qs.iterator(chunk_size=BATCH):
         day = compute_day(
             _events_from_sequence(row.area_sequence, row.date_at - timedelta(days=1)), rules

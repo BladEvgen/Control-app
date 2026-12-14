@@ -37,7 +37,14 @@ from monitoring_app.admin import (
     StaffAdmin,
     admin_site,
 )
-from monitoring_app.attendance_fetcher import DayResult, compute_day, tally_devices
+from monitoring_app.attendance_fetcher import (
+    DayResult,
+    DeviceRules,
+    classify_device,
+    compute_day,
+    merge_device_roles,
+    tally_devices,
+)
 from monitoring_app.cache_conf import Cache
 from monitoring_app.capture_meta import build_signals, capture_meta_fields, normalize_capture_meta
 from monitoring_app.consumers import (
@@ -2776,17 +2783,16 @@ class AttendanceMediaAccessTest(APITestCase):
 
 
 @override_settings(
-    ATTENDANCE_EXIT_DEVICE_SNS=frozenset({"DEV-EXIT-AMB", "DEV-EXIT-02", "DEV-GATE-01"}),
     ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS=frozenset({"DEV-EXIT-AMB"}),
-    ATTENDANCE_REENTRY_DEVICE_SNS=frozenset(
-        {"DEV-REENTRY-01", "DEV-GATE-10", "DEV-GATE-02", "DEV-GATE-03"}
-    ),
-    ATTENDANCE_TURNSTILE_DEVICE_SNS=frozenset(
-        {"DEV-GATE-10", "DEV-GATE-02", "DEV-GATE-03", "DEV-GATE-01", "DEV-EXIT-02"}
-    ),
+    ATTENDANCE_REENTRY_DEVICE_SNS=frozenset({"DEV-REENTRY-01"}),
     ATTENDANCE_AMBIGUOUS_EXIT_GRACE_MINUTES=45,
 )
 class AttendanceFetcherExitResolutionTest(TestCase):
+    def setUp(self):
+        roles = {sn: {"role": "entry"} for sn in ("DEV-GATE-10", "DEV-GATE-02", "DEV-GATE-03")}
+        roles.update({sn: {"role": "exit"} for sn in ("DEV-GATE-01", "DEV-EXIT-02")})
+        AttendanceSettings.objects.update_or_create(pk=1, defaults={"device_roles": roles})
+
     def _event(self, hh: int, mm: int, dev_sn: str, area: str) -> Dict[str, str]:
         return {
             "eventTime": f"2026-03-01T{hh:02d}:{mm:02d}:00",
@@ -4815,29 +4821,43 @@ class AreaFamilyTests(SimpleTestCase):
             self.assertFalse(utils.is_lift_terminal(area), area)
 
 
-@override_settings(
-    ATTENDANCE_EXIT_DEVICE_SNS=frozenset({"OUT1", "SWAPPED"}),
-    ATTENDANCE_TURNSTILE_DEVICE_SNS=frozenset({"IN1", "OUT1", "SWAPPED", "GONE"}),
-    ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS=frozenset(),
-    ATTENDANCE_REENTRY_DEVICE_SNS=frozenset(),
-    ATTENDANCE_API_TERMINAL_POOLS={"karasai": {"entry": [{"devSn": "LIFT", "areaName": "лифт"}]}},
-)
 class SkudDeviceCheckTests(TestCase):
     NEW = "BDY1244900009"
 
     @staticmethod
     def _stats(events, first, last, area="КАРАСАЙ"):
-        return {"events": events, "first": first, "last": last, "area": area}
+        return {"events": events, "staff_events": events, "first": first, "last": last, "area": area}
 
     def _devices(self):
         return {
             "IN1": self._stats(3000, 900, 10),
             "OUT1": self._stats(2500, 10, 880),
-            "SWAPPED": self._stats(1500, 870, 16),  # настроен выходом, а это вход
-            self.NEW: self._stats(1800, 16, 835),  # нет в настройках
-            "LIFT": self._stats(200, 0, 0, "лифт 1"),
-            "RARE": self._stats(5, 0, 0),
+            "SWAPPED": self._stats(1500, 870, 16),
+            self.NEW: self._stats(1800, 16, 835),
+            "LIFT": self._stats(9000, 309, 194, "лифт 1"),
+            "RARE": self._stats(5, 2, 1),
         }
+
+    def _summary(self, **extra):
+        return {
+            "devices": self._devices(),
+            "source_date": "2026-12-10",
+            "failed_chunks": [],
+            "device_changes": [
+                {"kind": "new", "sn": self.NEW, "area": "КАРАСАЙ", "role": "exit", "was": None},
+                {"kind": "swap", "sn": "SWAPPED", "area": "КАРАСАЙ", "role": "entry", "was": "exit"},
+            ],
+            **extra,
+        }
+
+    def _store_roles(self):
+        roles = {
+            "IN1": {"role": "entry", "area": "КАРАСАЙ", "seen": "2026-12-10"},
+            "GONE": {"role": "exit", "area": "КАРАСАЙ", "seen": "2026-12-09"},
+            "RETIRED": {"role": "entry", "area": "КАРАСАЙ", "seen": "2026-12-01"},
+            "OLD_LIFT": {"role": "inner", "area": "лифт 1", "seen": "2026-12-09"},
+        }
+        AttendanceSettings.objects.update_or_create(pk=1, defaults={"device_roles": roles})
 
     def test_tally_devices_counts_first_and_last_per_staff_day(self):
         day = [
@@ -4847,22 +4867,71 @@ class SkudDeviceCheckTests(TestCase):
         ]
         devices: Dict[str, Dict[str, Any]] = {}
         tally_devices(day + [{"devSn": "IN1", "eventTime": "2026-12-10 08:01:00"}], [day], devices)
-        self.assertEqual(devices["IN1"], {"events": 2, "first": 1, "last": 0, "area": "КАРАСАЙ"})
+        self.assertEqual(
+            devices["IN1"],
+            {"events": 2, "staff_events": 1, "first": 1, "last": 0, "area": "КАРАСАЙ"},
+        )
         self.assertEqual(devices["OUT1"]["last"], 1)
         self.assertEqual((devices["LIFT"]["first"], devices["LIFT"]["last"]), (0, 0))
 
-    def test_finds_new_swapped_and_silent_devices(self):
-        issues, exit_sns, turnstile_sns = device_check.check_devices(self._devices())
+    def test_classify_device_tells_turnstiles_from_lifts(self):
+        # Счётчики Карасай и лифта 1 за 03.11–12.12.2026.
+        self.assertEqual(classify_device(self._stats(3582, 1830, 135)), "entry")
+        self.assertEqual(classify_device(self._stats(4134, 80, 1670)), "exit")
+        self.assertEqual(classify_device(self._stats(9033, 309, 194, "лифт 1")), "inner")
+        self.assertIsNone(classify_device(self._stats(2, 2, 0)))  # мало данных
+
+    def test_merge_reports_new_and_swapped_turnstiles(self):
+        stored = {
+            "SWAPPED": {"role": "exit", "learned": "2026-12-01"},
+            "IN1": {"role": "entry", "learned": "2026-12-01"},
+        }
+        roles, changes = merge_device_roles(stored, self._devices(), date(2026, 12, 10))
+        self.assertEqual(
+            [(c["kind"], c["sn"], c["role"]) for c in changes],
+            [("new", self.NEW, "exit"), ("new", "OUT1", "exit"), ("swap", "SWAPPED", "entry")],
+        )
+        self.assertEqual(roles["LIFT"]["role"], "inner")
+        self.assertIsNone(roles["RARE"]["role"])
+        self.assertEqual(roles["IN1"]["seen"], "2026-12-10")
+
+    def test_refetch_of_history_keeps_newer_role(self):
+        stored = {"SWAPPED": {"role": "exit", "learned": "2026-12-10", "seen": "2026-12-10"}}
+        roles, changes = merge_device_roles(stored, self._devices(), date(2026, 11, 5))
+        self.assertEqual(roles["SWAPPED"]["role"], "exit")
+        self.assertEqual(roles["SWAPPED"]["seen"], "2026-12-10")
+        self.assertNotIn("SWAPPED", [c["sn"] for c in changes])
+
+    def test_replaced_turnstiles_count_before_and_after_swap(self):
+        november = {"CORL_IN": self._stats(500, 300, 20), "CORL_OUT": self._stats(500, 10, 280)}
+        december = {"BDY_IN": self._stats(500, 300, 20), "BDY_OUT": self._stats(500, 10, 280)}
+        roles, _ = merge_device_roles({}, november, date(2026, 11, 30))
+        roles, _ = merge_device_roles(roles, december, date(2026, 12, 9))
+        rules = DeviceRules.from_roles(roles)
+        for entry_sn, exit_sn in (("CORL_IN", "CORL_OUT"), ("BDY_IN", "BDY_OUT")):
+            day = compute_day(
+                [
+                    {"devSn": entry_sn, "eventTime": "2026-12-09 10:18:00", "areaName": "КАРАСАЙ"},
+                    {"devSn": exit_sn, "eventTime": "2026-12-09 14:00:00", "areaName": "КАРАСАЙ"},
+                ],
+                rules,
+            ).variants["turnstile"]
+            self.assertEqual(day["first_in"].strftime("%H:%M"), "10:18", entry_sn)
+            self.assertEqual(day["effective_work_seconds"], 13320, entry_sn)
+
+    def test_check_reports_changes_and_recently_silent_turnstiles(self):
+        self._store_roles()
+        issues = device_check.check_devices(self._summary())
         self.assertEqual(
             sorted((issue.kind, issue.sn) for issue in issues),
             [("new", self.NEW), ("silent", "GONE"), ("swap", "SWAPPED")],
         )
-        self.assertEqual(exit_sns, [self.NEW, "OUT1"])
-        self.assertEqual(turnstile_sns, [self.NEW, "IN1", "OUT1", "SWAPPED"])
 
     def test_quiet_day_does_not_report_silent_devices(self):
+        self._store_roles()
         quiet = {"IN1": self._stats(300, 90, 1), "OUT1": self._stats(300, 1, 90)}
-        self.assertEqual(device_check.check_devices(quiet)[0], [])
+        summary = {"devices": quiet, "source_date": "2026-12-10", "device_changes": []}
+        self.assertEqual(device_check.check_devices(summary), [])
 
     def test_mask_keeps_serials_apart(self):
         others = {"CJKT195160026", "CJKT214260026", "BDY1244900009"}
@@ -4878,7 +4947,8 @@ class SkudDeviceCheckTests(TestCase):
         User.objects.create_superuser("nomail", "", "x")
         User.objects.create_user("staff", "staff@example.com", "x", is_staff=True)
         cache.clear()
-        summary = {"devices": self._devices(), "source_date": "2026-12-10", "failed_chunks": []}
+        self._store_roles()
+        summary = self._summary()
 
         self.assertTrue(device_check.notify_device_changes(summary))
         self.assertFalse(device_check.notify_device_changes(summary))
