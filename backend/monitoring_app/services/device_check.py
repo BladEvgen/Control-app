@@ -9,7 +9,7 @@ from django.core.mail import send_mail
 from django.template.loader import render_to_string
 
 from monitoring_app.attendance_fetcher import TURNSTILE_ROLES
-from monitoring_app.models import AttendanceSettings
+from monitoring_app.models import SkudDevice
 from monitoring_app.utils import ATTENDANCE_BUILDING_LABELS, resolve_area_family
 
 logger = logging.getLogger(__name__)
@@ -18,11 +18,11 @@ MIN_DAY_EVENTS = 5000
 SILENT_DAYS = 7
 RESEND_SECONDS = 7 * 24 * 3600
 
-SIDE_TEXT = {"entry": "вход", "exit": "выход", "inner": "внутреннее", None: "внутреннее"}
+SIDE_TEXT = {"entry": "вход", "exit": "выход", "inner": "внутреннее"}
 
 SECTIONS = (
-    ("swap", "Сменили роль", "роль", "warn"),
-    ("new", "Новые устройства", "новые", "exit"),
+    ("swap", "Роль стоит проверить", "проверить", "warn"),
+    ("new", "Новые, без роли", "новые", "exit"),
     ("silent", "Молчат весь день", "молчат", "danger"),
 )
 
@@ -60,41 +60,40 @@ def _building(area: str) -> str:
 
 
 def check_devices(summary: Dict[str, Any]) -> List[Issue]:
-    """Что поменялось в турникетах после выгрузки (роли уже применены). O(устройств).
+    """Что стоит проверить человеку после выгрузки; роли не меняются. O(устройств).
 
-    Новые и сменившие направление турникеты — из summary["device_changes"]. Молчащие —
-    турникеты, которые были видны за последние SILENT_DAYS дней, а в людный день пропали;
-    снятые устройства перестают попадать в письмо сами, через SILENT_DAYS дней.
+    Новые подсказки — из summary["device_hints"]. Молчащие — турникеты, которые были видны
+    за последние SILENT_DAYS дней, а в людный день пропали; снятые устройства перестают
+    попадать в письмо сами, через SILENT_DAYS дней.
     """
-    issues = [
-        Issue(
-            "new" if change["kind"] == "new" else "swap",
-            change["sn"],
-            _building(change["area"]),
-            SIDE_TEXT[change["role"]]
-            if change["kind"] == "new"
-            else f"был {SIDE_TEXT[change['was']]}, теперь {SIDE_TEXT[change['role']]}",
-            change["role"] if change["kind"] == "new" and change["role"] != "inner" else "warn",
+    issues = []
+    for device in SkudDevice.objects.filter(serial__in=summary.get("device_hints") or []):
+        hint = f"похоже на {SIDE_TEXT[device.suggested_role]}"
+        if device.role:
+            hint = f"назначено {SIDE_TEXT[device.role]}, {hint}"
+        issues.append(
+            Issue(
+                "swap" if device.role else "new",
+                device.serial,
+                _building(device.area),
+                hint,
+                "warn" if device.role else device.suggested_role,
+            )
         )
-        for change in summary.get("device_changes") or []
-    ]
     devices = summary.get("devices") or {}
     try:
         day = date.fromisoformat(summary.get("source_date", ""))
     except ValueError:
         return issues
     if sum(stats["events"] for stats in devices.values()) >= MIN_DAY_EVENTS:
-        since = (day - timedelta(days=SILENT_DAYS)).isoformat()
-        roles = AttendanceSettings.load().device_roles or {}
-        for sn, info in sorted(roles.items()):
-            if (
-                info.get("role") in TURNSTILE_ROLES
-                and sn not in devices
-                and since <= (info.get("seen") or "") < day.isoformat()
-            ):
-                issues.append(
-                    Issue("silent", sn, _building(info.get("area", "")), "нет событий", "danger")
-                )
+        silent = SkudDevice.objects.filter(
+            role__in=TURNSTILE_ROLES,
+            last_seen__gte=day - timedelta(days=SILENT_DAYS),
+            last_seen__lt=day,
+        ).exclude(serial__in=devices)
+        issues += [
+            Issue("silent", d.serial, _building(d.area), "нет событий", "danger") for d in silent
+        ]
     return issues
 
 
@@ -122,8 +121,10 @@ def render_alert(
         sections.append(
             {"title": title, "label": label, "count": len(rows), "fg": TONES[tone][1], "rows": rows}
         )
-    subject = f"СКУД {day}: изменились устройства ({len(issues)})"
-    text_lines = [f"Устройства СКУД за {day} изменились, роли уже применены."]
+    subject = f"СКУД {day}: проверьте устройства ({len(issues)})"
+    text_lines = [
+        f"Проверьте устройства СКУД за {day}. Система ничего не меняла, роли назначаете вы."
+    ]
     for section in sections:
         if section["rows"]:
             text_lines += ["", f"{section['title']} ({section['count']}):"]
@@ -133,7 +134,7 @@ def render_alert(
             ]
     text_lines += [
         "",
-        "Полные серийники лежат в логе сервера: logs/app.log, строка «SKUD devices changed».",
+        "Назначить роль: админка, раздел «Устройства СКУД».",
     ]
     html = render_to_string(
         "emails/skud_devices.html",
@@ -143,7 +144,7 @@ def render_alert(
 
 
 def notify_device_changes(summary: Dict[str, Any]) -> bool:
-    """Пишет активным суперпользователям с почтой, если турникеты дня изменились.
+    """Пишет активным суперпользователям с почтой, если устройства дня стоит проверить.
 
     Returns:
         True, если письмо отправлено.
@@ -155,7 +156,7 @@ def notify_device_changes(summary: Dict[str, Any]) -> bool:
     if not issues:
         return False
     logger.warning(
-        "SKUD devices changed: %s", [(i.kind, i.sn, i.building, i.status) for i in issues]
+        "SKUD devices need review: %s", [(i.kind, i.sn, i.building, i.status) for i in issues]
     )
     recipients = list(
         get_user_model()
@@ -172,7 +173,7 @@ def notify_device_changes(summary: Dict[str, Any]) -> bool:
 
     subject, text, html = render_alert(
         issues,
-        devices.keys() | (AttendanceSettings.load().device_roles or {}).keys(),
+        devices.keys() | set(SkudDevice.objects.values_list("serial", flat=True)),
         summary.get("source_date", ""),
     )
     try:

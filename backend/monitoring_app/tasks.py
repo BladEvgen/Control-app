@@ -14,6 +14,7 @@ from django.utils.dateparse import parse_datetime
 
 from monitoring_app import models, utils
 from monitoring_app.capture_meta import capture_meta_fields, order_signals, related_signals
+from monitoring_app.conf import conf
 from monitoring_app.photo_ws_broadcast import (
     broadcast_lesson_attendance_photo_meta_updates,
 )
@@ -27,7 +28,7 @@ PAD_SCAN_LOCK_KEY_PREFIX = "photo_pad_scan_lock"
 
 
 def _get_lesson_attendance_pad_lock_ttl() -> int:
-    return max(10, int(getattr(settings, "PHOTO_PAD_WS_SCAN_LOCK_TTL", 180)))
+    return max(10, int(conf.PHOTO_PAD_WS_SCAN_LOCK_TTL))
 
 
 def lesson_attendance_pad_lock_key(attendance_id: int) -> str:
@@ -366,6 +367,31 @@ def get_all_attendance_task(days=None):
     return summary
 
 
+RECALC_PENDING_KEY = "attendance_recalc_pending"
+RECALC_WINDOW_SECONDS = 5
+
+
+@shared_task(name="monitoring_app.tasks.refetch_attendance_days")
+def refetch_attendance_days(start: Optional[str] = None, end: Optional[str] = None) -> None:
+    """Перевыгрузка дней с текущими ролями устройств, по умолчанию вчера.
+
+    Дни без проходов не затираются, кэши затронутых людей сбрасывает сама выгрузка.
+    """
+    from django.core.management import call_command
+
+    # call_command не прогоняет значения через type= аргумента: нужны готовые даты.
+    yesterday = timezone.localdate() - datetime.timedelta(days=1)
+    first = datetime.date.fromisoformat(start) if start else yesterday
+    last = datetime.date.fromisoformat(end) if end else first
+    call_command("refetch_attendance", start=first, end=last)
+
+
+def schedule_attendance_recalc() -> None:
+    """Пересчёт вчерашнего дня; правки в пределах окна (списком или подряд) дают один запуск."""
+    if cache.add(RECALC_PENDING_KEY, 1, RECALC_WINDOW_SECONDS):
+        cast(Any, refetch_attendance_days).apply_async(countdown=RECALC_WINDOW_SECONDS + 1)
+
+
 @shared_task(name="monitoring_app.tasks.rebuild_staff_attendance_report")
 def rebuild_staff_attendance_report(mode=None):
     """Переписывает отчётные поля StaffAttendance под режим AttendanceSettings (без API СКУД)."""
@@ -447,22 +473,22 @@ def _get_lesson_auto_close_minutes(first_in: datetime.datetime) -> int:
     """Ступенчатое авто-закрытие занятия.
 
     Сейчас все уровни (дневной, с 18:00, с 20:00) по умолчанию закрываются
-    через 5 минут; пороги можно развести через env LESSON_ATTENDANCE_AUTO_CLOSE_*.
+    через 5 минут; пороги меняются в админке, «Настройки посещаемости».
     """
     local_first_in = timezone.localtime(first_in)
     evening_start_hour = max(
         0,
-        int(settings.LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_START_HOUR),
+        int(conf.LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_START_HOUR),
     )
     late_start_hour = max(
         evening_start_hour,
-        int(settings.LESSON_ATTENDANCE_AUTO_CLOSE_LATE_START_HOUR),
+        int(conf.LESSON_ATTENDANCE_AUTO_CLOSE_LATE_START_HOUR),
     )
     if local_first_in.hour >= late_start_hour:
-        return max(1, int(settings.LESSON_ATTENDANCE_AUTO_CLOSE_LATE_MINUTES))
+        return max(1, int(conf.LESSON_ATTENDANCE_AUTO_CLOSE_LATE_MINUTES))
     if local_first_in.hour >= evening_start_hour:
-        return max(1, int(settings.LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_MINUTES))
-    return max(1, int(settings.LESSON_ATTENDANCE_AUTO_CLOSE_DEFAULT_MINUTES))
+        return max(1, int(conf.LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_MINUTES))
+    return max(1, int(conf.LESSON_ATTENDANCE_AUTO_CLOSE_DEFAULT_MINUTES))
 
 
 def _calculate_lesson_auto_last_out(
@@ -520,9 +546,9 @@ def update_lesson_attendance_last_out():
     try:
         now = timezone.now()
         min_auto_close_minutes = min(
-            max(1, int(settings.LESSON_ATTENDANCE_AUTO_CLOSE_DEFAULT_MINUTES)),
-            max(1, int(settings.LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_MINUTES)),
-            max(1, int(settings.LESSON_ATTENDANCE_AUTO_CLOSE_LATE_MINUTES)),
+            max(1, int(conf.LESSON_ATTENDANCE_AUTO_CLOSE_DEFAULT_MINUTES)),
+            max(1, int(conf.LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_MINUTES)),
+            max(1, int(conf.LESSON_ATTENDANCE_AUTO_CLOSE_LATE_MINUTES)),
         )
         oldest_open_cutoff = now - datetime.timedelta(minutes=min_auto_close_minutes)
 
@@ -800,9 +826,9 @@ def process_lesson_attendance_batch(attendance_data, _image_name, image_content)
     queue="control_app_queue",
 )
 def scan_lesson_attendance_photos_hourly(
-    batch_size: int = 100,
-    max_records: int = 200,
-    device: str = "auto",
+    batch_size: Optional[int] = None,
+    max_records: Optional[int] = None,
+    device: Optional[str] = None,
     only_today: bool = True,
 ):
     """Почасовой инкрементальный антифрод-скан фотографий LessonAttendance.
@@ -824,11 +850,11 @@ def scan_lesson_attendance_photos_hourly(
     log_prefix = "[lesson_photo_pad_hourly]"
     batch_size = max(
         1,
-        int(batch_size or getattr(settings, "PHOTO_PAD_HOURLY_BATCH_SIZE", 100)),
+        int(batch_size or conf.PHOTO_PAD_HOURLY_BATCH_SIZE),
     )
     max_records = max(
         1,
-        int(max_records or getattr(settings, "PHOTO_PAD_HOURLY_MAX_RECORDS", 200)),
+        int(max_records or conf.PHOTO_PAD_HOURLY_MAX_RECORDS),
     )
     qs = _lesson_attendance_pad_candidate_queryset(
         only_today=only_today,
@@ -837,7 +863,7 @@ def scan_lesson_attendance_photos_hourly(
     records = list(qs[:max_records]) if max_records else list(qs)
     return _run_lesson_attendance_pad_scan(
         records=records,
-        device=device,
+        device=device or conf.PHOTO_PAD_DEVICE,
         batch_size=batch_size,
         log_prefix=log_prefix,
         mode=("today" if only_today else "all"),
@@ -850,9 +876,9 @@ def scan_lesson_attendance_photos_hourly(
     queue="control_app_queue",
 )
 def scan_lesson_attendance_photos_backlog(
-    batch_size: int = 50,
-    max_records: int = 100,
-    device: str = "auto",
+    batch_size: Optional[int] = None,
+    max_records: Optional[int] = None,
+    device: Optional[str] = None,
 ) -> dict[str, Union[int, float, str]]:
     """Scan the oldest historical PAD backlog outside the current local date.
 
@@ -867,8 +893,8 @@ def scan_lesson_attendance_photos_backlog(
     from monitoring_app.photo_pad import PAD_MODEL_VERSION
 
     log_prefix = "[lesson_photo_pad_backlog]"
-    hourly_batch = int(getattr(settings, "PHOTO_PAD_HOURLY_BATCH_SIZE", 100))
-    hourly_max = int(getattr(settings, "PHOTO_PAD_HOURLY_MAX_RECORDS", 200))
+    hourly_batch = int(conf.PHOTO_PAD_HOURLY_BATCH_SIZE)
+    hourly_max = int(conf.PHOTO_PAD_HOURLY_MAX_RECORDS)
     batch_size = max(1, int(batch_size or min(hourly_batch, 50)))
     max_records = max(1, int(max_records or max(50, min(hourly_max // 4, 100))))
     qs = _lesson_attendance_pad_candidate_queryset(
@@ -878,7 +904,7 @@ def scan_lesson_attendance_photos_backlog(
     records = list(qs[:max_records]) if max_records else list(qs)
     return _run_lesson_attendance_pad_scan(
         records=records,
-        device=device,
+        device=device or conf.PHOTO_PAD_DEVICE,
         batch_size=batch_size,
         log_prefix=log_prefix,
         mode="backlog",

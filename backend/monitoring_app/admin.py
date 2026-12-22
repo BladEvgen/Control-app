@@ -31,7 +31,7 @@ from django.shortcuts import redirect
 from django.template.loader import render_to_string
 from django.urls import path, reverse
 from django.utils import timezone
-from django.utils.dateparse import parse_datetime
+from django.utils.dateparse import parse_date, parse_datetime
 from django.utils.decorators import method_decorator
 from django.utils.formats import date_format
 from django.utils.html import format_html, format_html_join
@@ -40,11 +40,13 @@ from django.views.decorators.http import require_POST
 from django_admin_geomap import ModelAdmin as GeoModelAdmin
 from unfold.admin import ModelAdmin as UnfoldModelAdmin
 from unfold.admin import StackedInline, TabularInline
+from unfold.decorators import display
 from unfold.sites import UnfoldAdminSite
 
 from django_settings.admin_theme import PALETTE_COOKIE_NAME, palette_choices, selected_palette
 from monitoring_app import utils as monitoring_utils
 from monitoring_app.cache_conf import set_tracked
+from monitoring_app.conf import conf
 from monitoring_app.group_match import childdepartment_pks_for_group_style_search
 from monitoring_app.lesson_locations_conf import (
     ACCEPTANCE_R_CLUSTER,
@@ -61,6 +63,7 @@ from monitoring_app.models import (
     AttendanceSettings,
     ChildDepartment,
     ClassLocation,
+    FaceSettings,
     FileCategory,
     LessonAttendance,
     LessonAttendanceCaptureMeta,
@@ -72,10 +75,12 @@ from monitoring_app.models import (
     PublicHoliday,
     RemoteActivityDay,
     RemoteWork,
+    SkudDevice,
     Staff,
     StaffAttendance,
     StaffFaceMask,
     StaffFaceSample,
+    SystemSettings,
     UserProfile,
 )
 from monitoring_app.pad_admin_summary import (
@@ -751,9 +756,10 @@ class APIKeyAdmin(UnfoldModelAdmin):
         "created_at",
         "short_key",
         "is_active",
+        "staff_sync_allowed",
     )
-    list_filter = ("created_at", "created_by", "is_active")
-    list_editable = ("is_active",)
+    list_filter = ("created_at", "created_by", "is_active", "staff_sync_allowed")
+    list_editable = ("is_active", "staff_sync_allowed")
     search_fields = ("key_name", "created_by__username")
     ordering = ("-created_at", "key_name")
     readonly_fields = ("key", "created_at", "created_by")
@@ -763,7 +769,7 @@ class APIKeyAdmin(UnfoldModelAdmin):
         (
             "Основная информация",
             {
-                "fields": ("key_name", "key", "is_active"),
+                "fields": ("key_name", "key", "is_active", "staff_sync_allowed"),
                 "classes": ("wide",),
             },
         ),
@@ -1545,20 +1551,441 @@ class CachedCountQuerySet:
         return getattr(self._queryset, name)
 
 
-@admin.register(AttendanceSettings, site=admin_site)
-class AttendanceSettingsAdmin(UnfoldModelAdmin):
-    list_display = ("__str__", "turnstile_only", "shared_point_radius_m")
+RECALC_MAX_DAYS = 31
+
+
+class SingletonSettingsAdmin(UnfoldModelAdmin):
+    """Одна строка настроек: из меню сразу открывается форма с вкладками.
+
+    Возврат к исходным значениям и живые примеры — admin/js/settings_admin.js: он подставляет
+    data-default в поля, а сохраняет и проверяет их обычная форма.
+    """
+
+    warn_unsaved_form = True
+    examples: dict[str, str] = {}  # вкладка → имя примера в settings_admin.js
+
+    class Media:
+        css = {"all": ("admin/css/settings_admin.css",)}
+        js = ("admin/js/settings_admin.js",)
+
+    def get_fieldsets(self, request, obj=None):
+        # Unfold рисует пояснение вкладки без отступов, поэтому блок свой.
+        return [
+            (
+                title,
+                {
+                    **options,
+                    "description": format_html(
+                        '<div class="settings-note"><p>{}</p>'
+                        '<ul class="settings-example" data-example="{}" aria-live="polite"></ul></div>',
+                        options.get("description", ""),
+                        self.examples.get(title, ""),
+                    ),
+                },
+            )
+            for title, options in super().get_fieldsets(request, obj)
+        ]
+
+    def formfield_for_dbfield(self, db_field, request, **kwargs):
+        field: Any = super().formfield_for_dbfield(db_field, request, **kwargs)
+        if field is None or not db_field.has_default():
+            return field
+        default = db_field.get_default()
+        if isinstance(default, bool):
+            shown = "включено" if default else "выключено"
+            value = "true" if default else "false"
+        else:
+            shown = dict(db_field.flatchoices).get(default, default)
+            value = str(default)
+        note = f"Исходное значение: {shown}."
+        limits = {v.code: v.limit_value for v in db_field.validators if hasattr(v, "limit_value")}
+        if {"min_value", "max_value"} <= limits.keys():
+            note += f" Можно от {limits['min_value']} до {limits['max_value']}."
+            field.widget.attrs.update(min=limits["min_value"], max=limits["max_value"])
+        field.widget.attrs.update({"data-default": value, "data-default-label": shown})
+        field.help_text = f"{field.help_text} {note}".strip()
+        return field
 
     def has_add_permission(self, request):
-        return not AttendanceSettings.objects.exists()
+        return False
 
     def has_delete_permission(self, request, obj=None):
         return False
 
     def changelist_view(self, request, extra_context=None):
-        return redirect(
-            "admin:monitoring_app_attendancesettings_change", AttendanceSettings.load().pk
+        opts = self.model._meta
+        return redirect(f"admin:{opts.app_label}_{opts.model_name}_change", self.model.load().pk)
+
+
+@admin.register(AttendanceSettings, site=admin_site)
+class AttendanceSettingsAdmin(SingletonSettingsAdmin):
+    examples = {"Турникеты": "skud", "Занятия": "close", "Время между занятиями": "bridge"}
+    fieldsets = (
+        (
+            "Турникеты",
+            {
+                "classes": ("tab",),
+                "description": "Какое устройство вход, выход или внутреннее, задаётся в разделе «Устройства СКУД». После смены сроков вчерашний день пересчитается сам.",
+                "fields": (
+                    "turnstile_only",
+                    "attendance_repeat_tap_seconds",
+                    "attendance_ambiguous_exit_grace_minutes",
+                    "attendance_write_hmac_ttl_seconds",
+                ),
+            },
+        ),
+        (
+            "Занятия",
+            {
+                "classes": ("tab",),
+                "description": "Незакрытое занятие система закрывает сама.",
+                "fields": (
+                    "shared_point_radius_m",
+                    "lesson_attendance_auto_close_default_minutes",
+                    (
+                        "lesson_attendance_auto_close_evening_start_hour",
+                        "lesson_attendance_auto_close_evening_minutes",
+                    ),
+                    (
+                        "lesson_attendance_auto_close_late_start_hour",
+                        "lesson_attendance_auto_close_late_minutes",
+                    ),
+                ),
+            },
+        ),
+        (
+            "Время между занятиями",
+            {
+                "classes": ("tab",),
+                "description": "Сколько времени засчитать между двумя подтверждёнными отметками. Меняет отчёты и за прошлые дни.",
+                "fields": (
+                    ("lesson_bridge_full_minutes", "lesson_bridge_limit_minutes"),
+                    "lesson_bridge_decay",
+                    "lesson_bridge_radius_m",
+                    ("lesson_travel_base_minutes", "lesson_travel_min_per_km"),
+                    "lesson_travel_max_minutes",
+                ),
+            },
+        ),
+    )
+
+
+@admin.register(FaceSettings, site=admin_site)
+class FaceSettingsAdmin(SingletonSettingsAdmin):
+    examples = {"Проверка лица": "face", "Подлинность фото": "pad"}
+    fieldsets = (
+        (
+            "Проверка лица",
+            {
+                "classes": ("tab",),
+                "description": "Сходство от 0 до 1. Чем выше порог, тем меньше чужих пройдёт и тем чаще система откажет своим.",
+                "fields": (
+                    "face_verify_threshold",
+                    ("face_verify_impostor_gap_enable", "face_verify_impostor_gap_min"),
+                    ("face_recognition_threshold", "face_recognition_min_neighbor_gap"),
+                    "staff_login_replay_cosine",
+                ),
+            },
+        ),
+        (
+            "Качество кадра",
+            {
+                "classes": ("tab",),
+                "description": "Кадр хуже этих значений система не принимает.",
+                "fields": (
+                    "face_verify_probe_det_score_min",
+                    "face_verify_probe_face_area_ratio_min",
+                    ("face_verify_probe_max_abs_yaw", "face_verify_probe_max_abs_pitch"),
+                    ("face_parsing_enable", "face_parsing_use_for_api"),
+                    "face_parsing_glasses_frac_min",
+                ),
+            },
+        ),
+        (
+            "Подлинность фото",
+            {
+                "classes": ("tab",),
+                "description": "Поиск фото с экрана и распечаток.",
+                "fields": (
+                    "photo_pad_device",
+                    ("photo_pad_hourly_batch_size", "photo_pad_hourly_max_records"),
+                    "photo_pad_ws_scan_enabled",
+                    ("photo_pad_ws_scan_flush_delay", "photo_pad_ws_scan_max_wait"),
+                    ("photo_pad_ws_scan_max_items", "photo_pad_ws_scan_lock_ttl"),
+                ),
+            },
+        ),
+        (
+            "Эталоны",
+            {
+                "classes": ("tab",),
+                "description": "С какими фото человека сравнивается новый кадр.",
+                "fields": (
+                    "face_bootstrap_max_active_samples",
+                    "face_sample_dedupe_max_cos",
+                    ("face_runtime_include_face_samples", "face_runtime_add_centroid_prototypes"),
+                    "face_runtime_centroid_min_rows",
+                    (
+                        "face_training_include_lesson_attendance",
+                        "face_training_lesson_attendance_max",
+                    ),
+                ),
+            },
+        ),
+        (
+            "Отбор фото в галерею",
+            {
+                "classes": ("tab",),
+                "description": "Тонкая настройка. Действует, когда галерея собирается заново.",
+                "fields": (
+                    (
+                        "face_gallery_enrollment_pad_validate",
+                        "face_gallery_enrollment_pad_max_risk",
+                    ),
+                    (
+                        "face_gallery_enrollment_det_score_min",
+                        "face_gallery_enrollment_face_area_ratio_min",
+                    ),
+                    "face_gallery_enrollment_blur_min",
+                    (
+                        "face_gallery_enrollment_brightness_min",
+                        "face_gallery_enrollment_brightness_max",
+                    ),
+                    (
+                        "face_gallery_enrollment_max_abs_yaw",
+                        "face_gallery_enrollment_max_abs_pitch",
+                    ),
+                    (
+                        "face_gallery_attendance_min_anchor_cos",
+                        "face_gallery_attendance_min_no_anchor_count",
+                    ),
+                    "face_gallery_enrollment_min_centroid_cos",
+                    ("face_gallery_real_dedupe_max_cos", "face_gallery_real_max_prototypes"),
+                    (
+                        "face_gallery_real_meta_accepted_detail_limit",
+                        "face_gallery_real_meta_rejected_detail_limit",
+                    ),
+                ),
+            },
+        ),
+    )
+
+
+@admin.register(SystemSettings, site=admin_site)
+class SystemSettingsAdmin(SingletonSettingsAdmin):
+    examples = {"Вход в систему": "session"}
+    fieldsets = (
+        (
+            "Вход в систему",
+            {
+                "classes": ("tab",),
+                "fields": (
+                    "jwt_session_max_hours",
+                    "staff_jwt_session_max_hours",
+                    ("staff_jwt_access_minutes", "staff_jwt_refresh_minutes"),
+                ),
+            },
+        ),
+        (
+            "Загрузка фото",
+            {
+                "classes": ("tab",),
+                "fields": (
+                    "staff_avatar_upload_max_mb",
+                    "staff_upload_max_megapixels",
+                    "staff_upload_jpeg_quality",
+                ),
+            },
+        ),
+        (
+            "Озвучка",
+            {
+                "description": "Голос Microsoft, которым Face Lab читает подсказки. Выберите голос, "
+                "нажмите «Прослушать», затем «Сохранить». Нужен интернет.",
+                "classes": ("tab",),
+                "fields": (
+                    "face_lab_edge_tts_voice_ru",
+                    "face_lab_edge_tts_voice_kk",
+                    "face_lab_edge_tts_voice_en",
+                ),
+            },
+        ),
+        (
+            "Оформление",
+            {
+                "classes": ("tab",),
+                "fields": ("admin_primary_color",),
+            },
+        ),
+    )
+
+    def get_urls(self):
+        return [
+            path(
+                "voice-preview/",
+                self.admin_site.admin_view(self.voice_preview_view),
+                name="monitoring_app_systemsettings_voice_preview",
+            ),
+            *super().get_urls(),
+        ]
+
+    def voice_preview_view(self, request):
+        """MP3 с фразой выбранным голосом; голос только из списка поля."""
+        if not self.has_view_permission(request):
+            raise PermissionDenied
+        lang, voice = request.GET.get("lang"), request.GET.get("voice")
+        if lang not in ("ru", "kk", "en"):
+            return HttpResponseBadRequest("Неизвестный язык")
+        field: Any = SystemSettings._meta.get_field(f"face_lab_edge_tts_voice_{lang}")
+        if voice not in dict(field.flatchoices):
+            return HttpResponseBadRequest("Неизвестный голос")
+        from monitoring_app.face_lab_tts import phrase_mp3
+
+        try:
+            audio = phrase_mp3("face", lang, voice)
+        except Exception:
+            logger.exception("voice preview failed: %s", voice)
+            audio = b""
+        if not audio:
+            return HttpResponse("Сервис озвучки не ответил", status=502)
+        return HttpResponse(audio, content_type="audio/mpeg")
+
+
+@admin.register(SkudDevice, site=admin_site)
+class SkudDeviceAdmin(UnfoldModelAdmin):
+    change_list_template = "admin/monitoring_app/skuddevice/change_list.html"
+    list_display = ("serial", "area", "role", "hint", "manual_direction", "last_seen")
+    list_editable = ("role", "manual_direction")
+    list_filter = ("role", "area")
+    search_fields = ("serial", "area")
+    sortable_by = ()
+    readonly_fields = ("hint", "last_seen")
+    fields = ("serial", "area", "role", "hint", "manual_direction", "last_seen")
+    actions = ("accept_hint", "restore_initial")
+
+    class Media:
+        css = {"all": ("admin/css/settings_admin.css",)}
+        js = ("admin/js/settings_admin.js",)
+
+    @display(description="Похоже на", label={"differs": "warning"})
+    def hint(self, obj):
+        if obj.has_hint:
+            return "differs", obj.get_suggested_role_display()
+        return None
+
+    def get_actions(self, request):
+        """К обычным действиям добавляет «Назначить: <роль>» для выбранных строк."""
+        actions: dict[str, Any] = super().get_actions(request)
+        if self.has_change_permission(request):
+            for role, title in SkudDevice.ROLE_CHOICES:
+                if role:
+                    name = f"assign_{role}"
+                    actions[name] = (self._assign_action(role), name, f"Назначить: {title}")
+        return actions
+
+    @staticmethod
+    def _assign_action(role):
+        def assign(modeladmin, request, queryset):
+            modeladmin.apply_changes(request, [(device, {"role": role}) for device in queryset])
+
+        return assign
+
+    @admin.action(description="Принять подсказку", permissions=("change",))
+    def accept_hint(self, request, queryset):
+        self.apply_changes(
+            request, [(d, {"role": d.suggested_role}) for d in queryset if d.has_hint]
         )
+
+    @admin.action(description="Вернуть исходные роли", permissions=("change",))
+    def restore_initial(self, request, queryset):
+        # У устройств, появившихся позже, исходной роли нет: их не трогаем.
+        self.apply_changes(
+            request,
+            [
+                (d, {"role": d.initial_role, "manual_direction": d.initial_direction})
+                for d in queryset
+                if d.initial_role
+            ],
+        )
+
+    def apply_changes(self, request, changes):
+        """Сохраняет по одному: так срабатывают сигналы и остаётся история."""
+        changed = roles = 0
+        for device, values in changes:
+            fields = [name for name, value in values.items() if getattr(device, name) != value]
+            if not fields:
+                continue
+            for name in fields:
+                setattr(device, name, values[name])
+            device.save(update_fields=fields)
+            self.log_change(request, device, f"Роль: {device.get_role_display()}")
+            changed += 1
+            roles += "role" in fields
+        self.message_user(
+            request,
+            f"Изменено устройств: {changed}." if changed else "Менять нечего.",
+            messages.SUCCESS if changed else messages.WARNING,
+        )
+        if roles:
+            self._tell_about_recalc(request)
+
+    def _tell_about_recalc(self, request):
+        self.message_user(
+            request,
+            "Вчерашний день пересчитывается, обновите отчёт через минуту. "
+            "Более ранние дни пересчитайте по датам ниже.",
+            messages.INFO,
+        )
+
+    def save_model(self, request, obj: Any, form, change):
+        super().save_model(request, obj, form, change)
+        if obj.role_changed and not getattr(request, "_recalc_told", False):
+            setattr(request, "_recalc_told", True)  # одно сообщение на весь список
+            self._tell_about_recalc(request)
+
+    def get_urls(self):
+        return [
+            path(
+                "recalc/",
+                self.admin_site.admin_view(self.recalc_view),
+                name="monitoring_app_skuddevice_recalc",
+            ),
+            *super().get_urls(),
+        ]
+
+    def recalc_view(self, request):
+        """Пересчёт прошлых дней с текущими ролями (POST), в фоне."""
+        if request.method == "POST":
+            if not self.has_change_permission(request):
+                raise PermissionDenied
+            start = parse_date(request.POST.get("start", ""))
+            end = parse_date(request.POST.get("end", ""))
+            if not start or not end or not start <= end < timezone.localdate():
+                self.message_user(
+                    request, "Укажите прошедшие даты: начало не позже конца.", messages.ERROR
+                )
+            elif (end - start).days >= RECALC_MAX_DAYS:
+                self.message_user(
+                    request, f"За один раз не больше {RECALC_MAX_DAYS} дней.", messages.ERROR
+                )
+            else:
+                from monitoring_app.tasks import refetch_attendance_days
+
+                cast(Any, refetch_attendance_days).delay(start.isoformat(), end.isoformat())
+                self.message_user(
+                    request,
+                    f"Пересчёт с {start:%d.%m.%Y} по {end:%d.%m.%Y} запущен. "
+                    "Один день занимает несколько секунд.",
+                )
+        return redirect("admin:monitoring_app_skuddevice_changelist")
+
+    def changelist_view(self, request, extra_context=None):
+        context: Any = {
+            **(extra_context or {}),
+            "can_recalc": self.has_change_permission(request),
+            "yesterday": (timezone.localdate() - timedelta(days=1)).isoformat(),
+        }
+        return super().changelist_view(request, context)
 
 
 @admin.register(StaffAttendance, site=admin_site)
@@ -2799,8 +3226,8 @@ class LessonAttendanceAdmin(GeoModelAdmin, UnfoldModelAdmin):
             return
 
         rescan_task = cast(Any, rescan_lesson_attendance_photo_ids)
-        pad_device = getattr(settings, "PHOTO_PAD_DEVICE", "auto")
-        pad_batch = getattr(settings, "PHOTO_PAD_HOURLY_BATCH_SIZE", 100)
+        pad_device = conf.PHOTO_PAD_DEVICE
+        pad_batch = conf.PHOTO_PAD_HOURLY_BATCH_SIZE
         selected_count = len(selected_ids)
         queued_count = len(photo_ids)
 

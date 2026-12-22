@@ -1,10 +1,12 @@
 """Credit for time between lesson marks: decaying trust, travel deducted between buildings."""
 
 import datetime
+from unittest.mock import patch
 
-from django.test import SimpleTestCase, override_settings
+from django.test import SimpleTestCase
 
 from monitoring_app import utils
+from monitoring_app.conf import conf
 from monitoring_app.services import attendance_day as ad
 
 UTC = datetime.timezone.utc
@@ -28,7 +30,8 @@ def credited_minutes(rows):
     return utils.merge_work_intervals_to_total_seconds(ad.lesson_presence_intervals(rows)) // 60
 
 
-@override_settings(
+@patch.dict(
+    vars(conf),
     LESSON_BRIDGE_FULL_MINUTES=150,
     LESSON_BRIDGE_LIMIT_MINUTES=360,
     LESSON_BRIDGE_DECAY=0.5,

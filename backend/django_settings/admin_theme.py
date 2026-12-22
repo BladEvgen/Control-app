@@ -1,11 +1,13 @@
 from django.conf import settings
 
+from monitoring_app.conf import conf
+
 PALETTE_COOKIE_NAME = "admin_palette"
 
 
 def selected_palette(request):
     palette = request.COOKIES.get(PALETTE_COOKIE_NAME)
-    return palette if palette in settings.ADMIN_PALETTES else settings.ADMIN_PRIMARY_COLOR
+    return palette if palette in settings.ADMIN_PALETTES else conf.ADMIN_PRIMARY_COLOR
 
 
 def primary_colors(request):

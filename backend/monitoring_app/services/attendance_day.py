@@ -27,6 +27,7 @@ from django.db.models import Q
 from django.utils import timezone
 
 from monitoring_app import models, utils
+from monitoring_app.conf import conf
 
 logger = logging.getLogger(__name__)
 
@@ -77,12 +78,10 @@ def photo_confirmed_clean(row) -> bool:
 
 def bridge_credit_seconds(seconds: float) -> int:
     """Убывающее доверие к промежутку без отметок: полностью до FULL, наполовину до LIMIT, дальше 0."""
-    from django.conf import settings
-
-    full = settings.LESSON_BRIDGE_FULL_MINUTES * 60
-    limit = settings.LESSON_BRIDGE_LIMIT_MINUTES * 60
+    full = conf.LESSON_BRIDGE_FULL_MINUTES * 60
+    limit = conf.LESSON_BRIDGE_LIMIT_MINUTES * 60
     s = max(0.0, min(seconds, limit))
-    return int(min(s, full) + max(0.0, s - full) * settings.LESSON_BRIDGE_DECAY)
+    return int(min(s, full) + max(0.0, s - full) * conf.LESSON_BRIDGE_DECAY)
 
 
 def lesson_bridges(la_records) -> List[LessonBridge]:
@@ -105,8 +104,6 @@ def lesson_bridges(la_records) -> List[LessonBridge]:
         travel_seconds, credited_seconds и reason (None / BRIDGE_PHOTO / BRIDGE_PLACE —
         почему не засчитано ничего). O(r).
     """
-    from django.conf import settings
-
     from monitoring_app.geo import calculate_distance_haversine
 
     out: List[LessonBridge] = []
@@ -122,12 +119,11 @@ def lesson_bridges(la_records) -> List[LessonBridge]:
             info["reason"] = BRIDGE_PLACE
             continue
         meters = calculate_distance_haversine(*coords)
-        if meters > settings.LESSON_BRIDGE_RADIUS_M:
+        if meters > conf.LESSON_BRIDGE_RADIUS_M:
             minutes = (
-                settings.LESSON_TRAVEL_BASE_MINUTES
-                + settings.LESSON_TRAVEL_MIN_PER_KM * meters / 1000
+                conf.LESSON_TRAVEL_BASE_MINUTES + conf.LESSON_TRAVEL_MIN_PER_KM * meters / 1000
             )
-            info["travel_seconds"] = int(60 * min(minutes, settings.LESSON_TRAVEL_MAX_MINUTES))
+            info["travel_seconds"] = int(60 * min(minutes, conf.LESSON_TRAVEL_MAX_MINUTES))
         info["credited_seconds"] = bridge_credit_seconds(gap - info["travel_seconds"])
     return out
 
@@ -554,9 +550,7 @@ def merge_day(sa_records, la_records, location_searcher=None) -> dict:
     combined["turnstile_missing"] = (
         "out"
         if combined["first_in"] and not combined["last_out"]
-        else "in"
-        if combined["last_out"] and not combined["first_in"]
-        else None
+        else "in" if combined["last_out"] and not combined["first_in"] else None
     )
     if "lesson_attendance" in (combined["first_in_source"], combined["last_out_source"]):
         combined["area_sequence"] = None

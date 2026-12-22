@@ -4,9 +4,10 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import numpy as np
-from django.test import SimpleTestCase, override_settings
+from django.test import TestCase
 
 from monitoring_app import ml
+from monitoring_app.conf import conf
 from monitoring_app.management.commands.build_staff_gallery_real import (
     _compact_gallery_report_for_disk,
 )
@@ -17,7 +18,7 @@ def _unit(values: list[float]) -> np.ndarray:
     return arr / max(float(np.linalg.norm(arr)), 1e-10)
 
 
-class FaceGalleryVettingTests(SimpleTestCase):
+class FaceGalleryVettingTests(TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
@@ -94,7 +95,8 @@ class FaceGalleryVettingTests(SimpleTestCase):
             "pose_pitch": 1.0,
         }
 
-    @override_settings(
+    @patch.dict(
+        vars(conf),
         FACE_GALLERY_ATTENDANCE_MIN_ANCHOR_COS=0.54,
         FACE_GALLERY_ENROLLMENT_MIN_CENTROID_COS=0.0,
         FACE_GALLERY_REAL_DEDUPE_MAX_COS=0.9999,
@@ -119,7 +121,8 @@ class FaceGalleryVettingTests(SimpleTestCase):
         self.assertEqual(report["accepted_by_source"], {"avatar": 1, "lesson_attendance": 1})
         self.assertEqual(report["rejected_by_reason"], {"gallery_pad_suspicious": 1})
 
-    @override_settings(
+    @patch.dict(
+        vars(conf),
         FACE_GALLERY_ATTENDANCE_MIN_ANCHOR_COS=0.70,
         FACE_GALLERY_ENROLLMENT_MIN_CENTROID_COS=0.0,
         FACE_GALLERY_REAL_DEDUPE_MAX_COS=0.9999,
@@ -143,7 +146,7 @@ class FaceGalleryVettingTests(SimpleTestCase):
         self.assertEqual(report["accepted_by_source"], {"avatar": 1})
         self.assertEqual(report["rejected_by_reason"], {"gallery_anchor_mismatch": 1})
 
-    @override_settings(FACE_GALLERY_ENROLLMENT_BLUR_MIN=20.0)
+    @patch.dict(vars(conf), FACE_GALLERY_ENROLLMENT_BLUR_MIN=20.0)
     def test_rejects_low_quality_face_even_when_pad_is_clean(self) -> None:
         avatar = self._file("avatar.jpg")
         sources = [{"path": avatar, "source": "avatar", "trusted": True}]
@@ -157,7 +160,7 @@ class FaceGalleryVettingTests(SimpleTestCase):
         self.assertEqual(rows, [])
         self.assertEqual(report["rejected_by_reason"], {"gallery_blurry_face": 1})
 
-    @override_settings(FACE_GALLERY_ATTENDANCE_MIN_NO_ANCHOR_COUNT=3)
+    @patch.dict(vars(conf), FACE_GALLERY_ATTENDANCE_MIN_NO_ANCHOR_COUNT=3)
     def test_rejects_single_attendance_frame_without_anchor(self) -> None:
         attendance = self._file("attendance.jpg")
         sources = [{"path": attendance, "source": "lesson_attendance", "trusted": False}]
@@ -170,8 +173,9 @@ class FaceGalleryVettingTests(SimpleTestCase):
         self.assertEqual(report["rejected_by_reason"], {"gallery_missing_anchor": 1})
 
 
-class FaceGalleryReportCompactionTests(SimpleTestCase):
-    @override_settings(
+class FaceGalleryReportCompactionTests(TestCase):
+    @patch.dict(
+        vars(conf),
         FACE_GALLERY_REAL_META_ACCEPTED_DETAIL_LIMIT=1,
         FACE_GALLERY_REAL_META_REJECTED_DETAIL_LIMIT=1,
     )

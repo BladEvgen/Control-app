@@ -1,0 +1,140 @@
+# Строки django-unfold, которых нет в его переводах.
+msgid ""
+msgstr ""
+"Content-Type: text/plain; charset=UTF-8\n"
+"Language: ru\n"
+
+msgid "Add new item"
+msgstr "Добавить"
+
+msgid "Add row"
+msgstr "Добавить строку"
+
+msgid "All applications"
+msgstr "Все разделы"
+
+msgid "Apply Filters"
+msgstr "Применить"
+
+msgid "Cancel"
+msgstr "Отмена"
+
+msgid "Change History"
+msgstr "История изменений"
+
+msgid "Collapse"
+msgstr "Свернуть"
+
+msgid "Current file"
+msgstr "Текущий файл"
+
+msgid "Dark"
+msgstr "Тёмная"
+
+msgid "Light"
+msgstr "Светлая"
+
+msgid "System"
+msgstr "Как в системе"
+
+msgid "Date from"
+msgstr "Дата с"
+
+msgid "Date to"
+msgstr "Дата по"
+
+msgid "From"
+msgstr "От"
+
+msgid "To"
+msgstr "До"
+
+msgid "Edit"
+msgstr "Изменить"
+
+msgid "Expand row"
+msgstr "Развернуть строку"
+
+msgid "False"
+msgstr "Нет"
+
+msgid "True"
+msgstr "Да"
+
+msgid "General"
+msgstr "Основное"
+
+msgid "Go back"
+msgstr "Назад"
+
+msgid "Loading more results..."
+msgstr "Загружаем ещё..."
+
+msgid "More actions"
+msgstr "Ещё действия"
+
+msgid "Next"
+msgstr "Далее"
+
+msgid "Previous"
+msgstr "Назад"
+
+msgid "No data"
+msgstr "Нет данных"
+
+msgid "No recent searches"
+msgstr "Недавних поисков нет"
+
+msgid "No results found"
+msgstr "Ничего не найдено"
+
+msgid "No results matching your query"
+msgstr "Ничего не найдено"
+
+msgid "Recent searches"
+msgstr "Недавние поиски"
+
+msgid "Reset filters"
+msgstr "Сбросить фильтры"
+
+msgid "Return to site"
+msgstr "На сайт"
+
+msgid "Run"
+msgstr "Выполнить"
+
+msgid "Search apps and models..."
+msgstr "Поиск по разделам"
+
+msgid "Select action"
+msgstr "Выберите действие"
+
+msgid "Select action to run"
+msgstr "Выберите действие"
+
+msgid "Select all rows"
+msgstr "Выбрать все строки"
+
+msgid "Select record"
+msgstr "Выбрать запись"
+
+msgid "Select value"
+msgstr "Выберите значение"
+
+msgid "This page yielded into no results. Create a new item or reset your filters."
+msgstr "Ничего не найдено. Сбросьте фильтры или добавьте запись."
+
+msgid "Toggle password visibility"
+msgstr "Показать или скрыть пароль"
+
+msgid "Type to search"
+msgstr "Поиск"
+
+msgid "Value"
+msgstr "Значение"
+
+msgid "Welcome"
+msgstr "Здравствуйте"
+
+msgid "Welcome back to"
+msgstr "Вход в"

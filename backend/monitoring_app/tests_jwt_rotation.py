@@ -5,8 +5,9 @@ from typing import Any, cast
 from unittest.mock import patch
 
 from django.contrib.auth import get_user_model
-from django.test import override_settings
 from rest_framework.test import APITestCase
+
+from monitoring_app.conf import conf
 
 
 class JwtRotationTest(APITestCase):
@@ -35,7 +36,7 @@ class JwtRotationTest(APITestCase):
         self.assertEqual(response.status_code, 200)
         self.assertEqual(self._refresh(token).status_code, 401)
 
-    @override_settings(JWT_SESSION_MAX_HOURS=12)
+    @patch.dict(vars(conf), JWT_SESSION_MAX_HOURS=12)
     def test_session_cannot_outlive_max_age_by_rotation(self):
         token = self._login()
         thirteen_hours_later = time.time() + 13 * 3600

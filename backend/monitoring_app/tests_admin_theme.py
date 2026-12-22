@@ -6,6 +6,7 @@ from django.test import Client, TestCase, override_settings
 from django.urls import reverse
 
 from django_settings.admin_theme import PALETTE_COOKIE_NAME
+from monitoring_app.conf import conf
 
 
 class AdminPaletteTests(TestCase):
@@ -44,20 +45,20 @@ class AdminPaletteTests(TestCase):
         other_browser = Client()
         other_browser.force_login(self.user)
         self.assertEqual(
-            other_browser.get(self.page).context["admin_palette"], settings.ADMIN_PRIMARY_COLOR
+            other_browser.get(self.page).context["admin_palette"], conf.ADMIN_PRIMARY_COLOR
         )
         self.assertEqual(settings.UNFOLD, configured)
 
     def test_reset_and_unknown_cookie_use_default(self):
         self.client.cookies[PALETTE_COOKIE_NAME] = "unknown"
         self.assertEqual(
-            self.client.get(self.page).context["admin_palette"], settings.ADMIN_PRIMARY_COLOR
+            self.client.get(self.page).context["admin_palette"], conf.ADMIN_PRIMARY_COLOR
         )
         self.client.post(self.url, {"palette": "emerald"})
         response = self.client.post(self.url, {"palette": ""})
         self.assertEqual(response.cookies[PALETTE_COOKIE_NAME]["max-age"], 0)
         self.assertEqual(
-            self.client.get(self.page).context["admin_palette"], settings.ADMIN_PRIMARY_COLOR
+            self.client.get(self.page).context["admin_palette"], conf.ADMIN_PRIMARY_COLOR
         )
 
     def test_unknown_palette_is_rejected_and_get_cannot_change_it(self):

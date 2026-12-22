@@ -10,7 +10,7 @@ HISTORY_DAYS = 60
 
 
 def learn_roles(apps, schema_editor):
-    from monitoring_app.attendance_fetcher import merge_device_roles
+    from monitoring_app.attendance_fetcher import suggest_role
 
     attendance = apps.get_model("monitoring_app", "StaffAttendance")
     last = attendance.objects.order_by("-date_at").values_list("date_at", flat=True).first()
@@ -37,9 +37,14 @@ def learn_roles(apps, schema_editor):
             slot(timed[0]["devSn"], timed[0].get("area"))["first"] += 1
             slot(timed[-1]["devSn"], timed[-1].get("area"))["last"] += 1
 
-    roles, _ = merge_device_roles({}, devices, last - timedelta(days=1))
-    for sn, info in roles.items():
-        info["seen"] = (seen.get(sn, last) - timedelta(days=1)).isoformat()
+    roles = {
+        sn: {
+            "role": suggest_role(stats),
+            "area": stats["area"],
+            "seen": (seen.get(sn, last) - timedelta(days=1)).isoformat(),
+        }
+        for sn, stats in devices.items()
+    }
     settings_model = apps.get_model("monitoring_app", "AttendanceSettings")
     settings_model.objects.get_or_create(pk=1)
     settings_model.objects.filter(pk=1).update(device_roles=roles)

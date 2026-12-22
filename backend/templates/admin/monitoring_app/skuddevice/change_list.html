@@ -1,0 +1,29 @@
+{% extends "admin/change_list.html" %}
+
+{% block content %}
+  {% if can_recalc %}
+  <form class="skud-recalc" method="post" action="{% url 'admin:monitoring_app_skuddevice_recalc' %}"
+        aria-labelledby="skud-recalc-title">
+    {% csrf_token %}
+    <div class="skud-recalc__text">
+      <h2 id="skud-recalc-title">Пересчитать прошлые дни</h2>
+      <p>Вчерашний день после смены роли пересчитается сам. Если за эти дни есть и проходы, и ручная запись, останутся проходы.</p>
+    </div>
+    <label>С <input type="date" name="start" value="{{ yesterday }}" max="{{ yesterday }}" required></label>
+    <label>По <input type="date" name="end" value="{{ yesterday }}" max="{{ yesterday }}" required></label>
+    <button type="submit">Пересчитать</button>
+  </form>
+  {% endif %}
+  <details class="skud-roles">
+    <summary>Что значит каждая роль</summary>
+    <dl>
+      <dt>Турникет: вход</dt><dd>Первый проход за день становится приходом.</dd>
+      <dt>Турникет: выход</dt><dd>Последний проход за день становится уходом.</dd>
+      <dt>Внутреннее: лифт, терминал</dt><dd>Видно только в истории перемещений. Кто прошёл лишь здесь, считается отсутствующим.</dd>
+      <dt>Переход: выход</dt><dd>Дверь между зданиями, как в ЦОС. Человек вскоре вернулся: это переход. Не вернулся: уход.</dd>
+      <dt>Переход: вход</dt><dd>Подтверждает, что человек вернулся через переход.</dd>
+      <dt>Не назначена</dt><dd>Новое устройство. Проходы не считаются, пока вы не выберете роль.</dd>
+    </dl>
+  </details>
+  {{ block.super }}
+{% endblock %}

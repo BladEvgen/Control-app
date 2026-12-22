@@ -1,6 +1,5 @@
 """Запись людей и отделов из Commander: создание, обновление и удаление пустых отделов."""
 
-from django.conf import settings
 from django.db import transaction
 from django.utils import timezone
 from drf_yasg.utils import swagger_auto_schema
@@ -40,14 +39,13 @@ class StaffSyncRequestSerializer(serializers.Serializer):
 
 
 class StaffSyncKeyPermission(BasePermission):
-    """Только активный ключ из ``STAFF_SYNC_API_KEY_NAMES``."""
+    """Только активный ключ с правом «Синхронизация сотрудников»."""
 
     def has_permission(self, request, view):
         key = request.headers.get("X-API-KEY", "")
-        names = getattr(settings, "STAFF_SYNC_API_KEY_NAMES", ())
         return (
-            bool(key and names)
-            and APIKey.objects.filter(key=key, is_active=True, key_name__in=names).exists()
+            bool(key)
+            and APIKey.objects.filter(key=key, is_active=True, staff_sync_allowed=True).exists()
         )
 
 

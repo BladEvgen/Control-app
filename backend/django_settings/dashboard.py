@@ -8,11 +8,19 @@ ADMIN_MODEL_GROUPS = (
     (
         "Посещаемость и локации",
         (
-            ("attendancesettings", "tune"),
             ("staffattendance", "door_front"),
             ("lessonattendance", "photo_camera"),
             ("classlocation", "location_on"),
             ("publicholiday", "event"),
+        ),
+    ),
+    (
+        "Настройки системы",
+        (
+            ("skuddevice", "sensor_door"),
+            ("attendancesettings", "tune"),
+            ("facesettings", "face_retouching_natural"),
+            ("systemsettings", "settings"),
         ),
     ),
     (

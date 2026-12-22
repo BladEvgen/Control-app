@@ -2,7 +2,6 @@ import time
 from datetime import datetime, timedelta, timezone
 from typing import TYPE_CHECKING, Any, Dict, cast
 
-from django.conf import settings
 from django.utils.decorators import method_decorator
 from drf_yasg import openapi
 from drf_yasg.utils import swagger_auto_schema
@@ -20,6 +19,7 @@ from rest_framework_simplejwt.views import (
 )
 
 from monitoring_app import models
+from monitoring_app.conf import conf
 
 if TYPE_CHECKING:
     from django.contrib.auth.models import AbstractUser
@@ -40,7 +40,7 @@ def _enforce_session_max_age(raw_refresh: Any) -> None:
     except TokenError:
         return
     started = int(token.get(SESSION_START_CLAIM) or token.get("iat") or 0)
-    if time.time() - started > settings.JWT_SESSION_MAX_HOURS * 3600:
+    if time.time() - started > conf.JWT_SESSION_MAX_HOURS * 3600:
         token.blacklist()
         raise InvalidToken("Сессия истекла: войдите заново.")
 
@@ -377,12 +377,19 @@ STAFF_ID_CLAIM = "staff_id"
 
 class StaffAccessToken(AccessToken):
     token_type = "staff_access"
-    lifetime = timedelta(minutes=settings.STAFF_JWT_ACCESS_MINUTES)
+
+    @property
+    def lifetime(self):
+        return timedelta(minutes=conf.STAFF_JWT_ACCESS_MINUTES)
 
 
 class StaffRefreshToken(RefreshToken):
     token_type = "staff_refresh"
-    lifetime = timedelta(minutes=settings.STAFF_JWT_REFRESH_MINUTES)
+
+    @property
+    def lifetime(self):
+        return timedelta(minutes=conf.STAFF_JWT_REFRESH_MINUTES)
+
     access_token_class = StaffAccessToken
 
 
@@ -395,6 +402,6 @@ def issue_staff_tokens(staff_id: int, session_start: int | None = None) -> dict:
     return {
         "access": str(refresh.access_token),
         "refresh": str(refresh),
-        "access_expires_in": settings.STAFF_JWT_ACCESS_MINUTES * 60,
-        "session_expires_at": started + settings.STAFF_JWT_SESSION_MAX_HOURS * 3600,
+        "access_expires_in": conf.STAFF_JWT_ACCESS_MINUTES * 60,
+        "session_expires_at": started + conf.STAFF_JWT_SESSION_MAX_HOURS * 3600,
     }

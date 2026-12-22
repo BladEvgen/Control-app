@@ -21,6 +21,8 @@ from django.utils.crypto import get_random_string
 from django_admin_geomap import GeoItem
 from rest_framework_simplejwt.tokens import RefreshToken
 
+from django_settings.admin_theme import PALETTE_LABELS
+
 User = get_user_model()
 
 logger = logging.getLogger(__name__)
@@ -116,6 +118,11 @@ class APIKey(models.Model):
     created_at = models.DateTimeField(auto_now_add=True, verbose_name="Дата создания")
     key = models.CharField(max_length=256, editable=False, verbose_name="Ключ")
     is_active = boolean_field(True, editable=True, verbose_name="Статус активности")
+    staff_sync_allowed = models.BooleanField(
+        default=False,
+        verbose_name="Синхронизация сотрудников",
+        help_text="Ключ может добавлять, переводить и увольнять сотрудников через API.",
+    )
 
     def __str__(self):
         status = "Активен" if self.is_active else "Деактивирован"
@@ -704,15 +711,56 @@ class RemoteActivityDay(models.Model):
         return f"{self.staff} — {self.day}: {self.active_seconds // 60} мин"
 
 
-class AttendanceSettings(models.Model):
-    """Singleton (pk=1): режим расчёта отчётного времени СКУД."""
+def _int_setting(default: int, low: int, high: int, title: str, help_text: str = ""):
+    return models.PositiveIntegerField(
+        default=default,
+        validators=[MinValueValidator(low), MaxValueValidator(high)],
+        verbose_name=title,
+        help_text=help_text,
+    )
+
+
+def _float_setting(default: float, low: float, high: float, title: str, help_text: str = ""):
+    return models.FloatField(
+        default=default,
+        validators=[MinValueValidator(low), MaxValueValidator(high)],
+        verbose_name=title,
+        help_text=help_text,
+    )
+
+
+class SingletonSettings(models.Model):
+    """Одна строка настроек (pk=1). Код читает её через monitoring_app.conf.conf."""
+
+    class Meta:
+        abstract = True
+
+    changed_fields: frozenset = frozenset()
+
+    def save(self, *args, **kwargs):
+        self.pk = 1
+        old = type(self).objects.filter(pk=1).values().first() or {}
+        self.changed_fields = frozenset(k for k, v in old.items() if getattr(self, k) != v)
+        super().save(*args, **kwargs)
+
+    @classmethod
+    def load(cls):
+        obj, _ = cls.objects.get_or_create(pk=1)
+        return obj
+
+    def __str__(self) -> str:
+        return str(self._meta.verbose_name)
+
+
+class AttendanceSettings(SingletonSettings):
+    """Расчёт посещаемости: СКУД, занятия, промежутки между отметками."""
 
     turnstile_only = models.BooleanField(
         default=True,
         verbose_name="Отчёт только по турникетам",
         help_text=(
             "Вкл: приход/уход и время в здании считаются только по турникетам "
-            "(какие устройства турникеты, система определяет сама по проходам); "
+            "(какие устройства турникеты, указано в разделе «Устройства СКУД»); "
             "нет турникета — нет на работе. "
             "Выкл: берутся все устройства (лифты, ЦОС), последний в выгрузке — уход. "
             "История перемещений всегда содержит все устройства. "
@@ -732,36 +780,484 @@ class AttendanceSettings(models.Model):
         ),
     )
 
-    device_roles = models.JSONField(
-        default=dict,
-        blank=True,
-        editable=False,
-        verbose_name="Роли устройств СКУД",
-        help_text=(
-            "{devSn: {role: entry|exit|inner, area, seen, learned}} — выводятся из проходов "
-            "при каждой выгрузке (attendance_fetcher.classify_device)."
-        ),
+    attendance_repeat_tap_seconds = _int_setting(
+        120,
+        0,
+        3600,
+        "Повторное прикладывание карты, с",
+        "Второе касание того же устройства за это время не считается новым проходом. Например, человек приложил карту дважды подряд.",
+    )
+    attendance_ambiguous_exit_grace_minutes = _int_setting(
+        45,
+        0,
+        720,
+        "Переход через ЦОС, мин",
+        "Человек вышел через ЦОС и за это время вошёл снова: это переход между зданиями, а не уход.",
+    )
+    attendance_write_hmac_ttl_seconds = _int_setting(
+        300,
+        1,
+        86400,
+        "Срок подписи ручной отметки, с",
+        "Сколько действует подписанный запрос внешней системы на запись посещаемости.",
+    )
+    lesson_attendance_auto_close_default_minutes = _int_setting(
+        5,
+        1,
+        720,
+        "Закрывать занятие днём через, мин",
+        "Через сколько минут после отметки занятие закроется само.",
+    )
+    lesson_attendance_auto_close_evening_start_hour = _int_setting(
+        18, 0, 23, "Вечер начинается в, ч", "С этого часа действует вечерний срок."
+    )
+    lesson_attendance_auto_close_evening_minutes = _int_setting(
+        5, 1, 720, "Закрывать занятие вечером через, мин", "Срок для занятий, начатых вечером."
+    )
+    lesson_attendance_auto_close_late_start_hour = _int_setting(
+        20, 0, 23, "Поздний вечер начинается в, ч", "Не раньше начала вечера."
+    )
+    lesson_attendance_auto_close_late_minutes = _int_setting(
+        5,
+        1,
+        720,
+        "Закрывать занятие поздно вечером через, мин",
+        "Срок для занятий, начатых поздно вечером.",
+    )
+    lesson_bridge_full_minutes = _int_setting(
+        150,
+        0,
+        1440,
+        "Промежуток засчитывается полностью до, мин",
+        "Время между двумя подтверждёнными отметками занятий.",
+    )
+    lesson_bridge_limit_minutes = _int_setting(
+        360,
+        0,
+        1440,
+        "Промежуток засчитывается частично до, мин",
+        "Всё, что дольше, не засчитывается.",
+    )
+    lesson_bridge_decay = _float_setting(
+        0.5, 0, 1, "Доля частичного зачёта", "0.5 означает половину времени сверх полного зачёта."
+    )
+    lesson_bridge_radius_m = _int_setting(
+        300,
+        0,
+        100000,
+        "Другой корпус дальше, м",
+        "Если отметки дальше друг от друга, из промежутка вычитается дорога.",
+    )
+    lesson_travel_base_minutes = _int_setting(
+        15, 0, 600, "Дорога: ожидание, мин", "Сколько в среднем ждут транспорт."
+    )
+    lesson_travel_min_per_km = _float_setting(
+        4.0,
+        0,
+        60,
+        "Дорога: минут на километр",
+        "4 минуты на километр примерно равны автобусу в пробках.",
+    )
+    lesson_travel_max_minutes = _int_setting(
+        60, 0, 600, "Дорога: не больше, мин", "Дольше этого дорога не вычитается."
     )
 
-    def save(self, *args, **kwargs):
-        self.pk = 1
-        super().save(*args, **kwargs)
-
-    @classmethod
-    def load(cls) -> "AttendanceSettings":
-        obj, _ = cls.objects.get_or_create(pk=1)
-        return obj
+    def clean(self):
+        if self.lesson_bridge_limit_minutes < self.lesson_bridge_full_minutes:
+            raise ValidationError(
+                {"lesson_bridge_limit_minutes": "Не может быть меньше полного зачёта."}
+            )
+        if (
+            self.lesson_attendance_auto_close_late_start_hour
+            < self.lesson_attendance_auto_close_evening_start_hour
+        ):
+            raise ValidationError(
+                {"lesson_attendance_auto_close_late_start_hour": "Не может быть раньше вечера."}
+            )
 
     @classmethod
     def report_mode(cls) -> str:
         return "turnstile" if cls.load().turnstile_only else "all"
 
-    def __str__(self) -> str:
-        return "Настройки посещаемости"
-
     class Meta:
         verbose_name = "Настройки посещаемости"
         verbose_name_plural = "Настройки посещаемости"
+
+
+class SkudDevice(models.Model):
+    """Устройство СКУД. Роль назначает человек, выгрузка пишет только подсказку."""
+
+    ROLE_UNSET = ""
+    ROLE_ENTRY = "entry"
+    ROLE_EXIT = "exit"
+    ROLE_INNER = "inner"
+    ROLE_BRIDGE_EXIT = "bridge_exit"
+    ROLE_BRIDGE_ENTRY = "bridge_entry"
+    ROLE_CHOICES = (
+        (ROLE_UNSET, "Не назначена"),
+        (ROLE_ENTRY, "Турникет: вход"),
+        (ROLE_EXIT, "Турникет: выход"),
+        (ROLE_INNER, "Внутреннее: лифт, терминал"),
+        (ROLE_BRIDGE_EXIT, "Переход: выход"),
+        (ROLE_BRIDGE_ENTRY, "Переход: вход"),
+    )
+
+    serial = models.CharField(max_length=64, unique=True, verbose_name="Серийный номер")
+    area = models.CharField(max_length=300, blank=True, verbose_name="Зона")
+    role = models.CharField(
+        max_length=16,
+        blank=True,
+        default=ROLE_UNSET,
+        choices=ROLE_CHOICES,
+        verbose_name="Роль",
+        help_text=(
+            "Приход и уход считаются по турникетам. Внутренние устройства и устройства без роли "
+            "видны только в истории перемещений. «Переход» нужен для ЦОС: выход через него "
+            "становится уходом, если человек вскоре не вернулся."
+        ),
+    )
+    suggested_role = models.CharField(
+        max_length=16,
+        blank=True,
+        default=ROLE_UNSET,
+        editable=False,
+        choices=ROLE_CHOICES,
+        verbose_name="Подсказка",
+    )
+    manual_direction = models.CharField(
+        max_length=8,
+        blank=True,
+        default="",
+        choices=(("", "Не использовать"), ("entry", "Приход"), ("exit", "Уход")),
+        verbose_name="Ручные отметки",
+        help_text=(
+            "Внешняя система записывает посещаемость без прохода. Здесь указано, может ли это "
+            "устройство быть приходом или уходом в такой записи."
+        ),
+    )
+    last_seen = models.DateField(
+        null=True, blank=True, editable=False, verbose_name="Последние проходы"
+    )
+    initial_role = models.CharField(
+        max_length=16, blank=True, default=ROLE_UNSET, editable=False, choices=ROLE_CHOICES
+    )
+    initial_direction = models.CharField(max_length=8, blank=True, default="", editable=False)
+
+    role_changed = False
+
+    def save(self, *args, **kwargs):
+        fields = kwargs.get("update_fields")
+        if fields is None or "role" in fields:
+            old = SkudDevice.objects.filter(pk=self.pk).values_list("role", flat=True).first()
+            self.role_changed = (old or self.ROLE_UNSET) != self.role
+        else:
+            self.role_changed = False
+        super().save(*args, **kwargs)
+
+    @property
+    def has_hint(self) -> bool:
+        """Подсказка расходится с ролью; роли перехода по проходам не угадываются."""
+        return bool(self.suggested_role) and self.role not in (
+            self.suggested_role,
+            self.ROLE_BRIDGE_EXIT,
+            self.ROLE_BRIDGE_ENTRY,
+        )
+
+    def __str__(self) -> str:
+        return f"{self.serial} ({self.area or 'зона неизвестна'})"
+
+    class Meta:
+        verbose_name = "Устройство СКУД"
+        verbose_name_plural = "Устройства СКУД"
+        ordering = ("area", "serial")
+
+
+class FaceSettings(SingletonSettings):
+    """Распознавание лиц и проверка подлинности фото."""
+
+    face_verify_threshold = _float_setting(
+        0.5,
+        0,
+        1,
+        "Порог проверки лица",
+        "Насколько лицо должно совпасть с эталоном. Выше: строже, но больше отказов своим.",
+    )
+    face_verify_impostor_gap_enable = models.BooleanField(
+        default=True,
+        verbose_name="Сравнивать с похожими людьми",
+        help_text="Отказывать, если лицо почти так же похоже на другого сотрудника.",
+    )
+    face_verify_impostor_gap_min = _float_setting(
+        0.05,
+        0,
+        1,
+        "Отрыв от похожего человека при проверке",
+        "Насколько своё сходство должно быть выше, чем у самого похожего другого человека.",
+    )
+    face_recognition_threshold = _float_setting(
+        0.5,
+        0,
+        1,
+        "Порог поиска по фото",
+        "Насколько лицо должно совпасть, чтобы найти человека среди всех.",
+    )
+    face_recognition_min_neighbor_gap = _float_setting(
+        0.05,
+        0,
+        1,
+        "Отрыв от второго кандидата при поиске",
+        "Если двое похожи почти одинаково, система никого не назовёт.",
+    )
+    staff_login_replay_cosine = _float_setting(
+        0.97,
+        0,
+        1,
+        "Порог повтора кадра при входе",
+        "Если новый кадр похож на прежний сильнее этого значения, вход считается повтором записи.",
+    )
+    face_verify_probe_det_score_min = _float_setting(
+        0.35,
+        0,
+        1,
+        "Минимальная уверенность, что в кадре лицо",
+        "Ниже этого значения система считает, что лица в кадре нет.",
+    )
+    face_verify_probe_face_area_ratio_min = _float_setting(
+        0.008,
+        0,
+        1,
+        "Минимальная доля лица в кадре",
+        "0.008 означает 0.8% площади кадра. Меньшие лица не проверяются.",
+    )
+    face_verify_probe_max_abs_yaw = _float_setting(
+        40.0, 0, 90, "Поворот головы не больше, °", "0 отключает проверку."
+    )
+    face_verify_probe_max_abs_pitch = _float_setting(
+        35.0, 0, 90, "Наклон головы не больше, °", "0 отключает проверку."
+    )
+    face_parsing_enable = models.BooleanField(
+        default=True,
+        verbose_name="Определять очки",
+        help_text="Нужно, чтобы сравнивать фото в очках с фото в очках.",
+    )
+    face_parsing_use_for_api = models.BooleanField(
+        default=True,
+        verbose_name="Определять очки при проверке через API",
+        help_text="Выключите, если проверка через API работает медленно.",
+    )
+    face_parsing_glasses_frac_min = _float_setting(
+        0.00035, 0, 1, "Доля пикселей очков", "С какой доли считать, что человек в очках."
+    )
+    photo_pad_device = models.CharField(
+        max_length=8,
+        default="auto",
+        choices=(("auto", "Автоматически"), ("cpu", "Процессор"), ("cuda", "Видеокарта")),
+        verbose_name="На чём проверять фото",
+        help_text="Оставьте «Автоматически», если не знаете точно, что есть видеокарта.",
+    )
+    photo_pad_hourly_batch_size = _int_setting(
+        200, 1, 5000, "Фото в одной пачке", "Чем больше, тем реже система пишет о ходе проверки."
+    )
+    photo_pad_hourly_max_records = _int_setting(
+        400, 1, 50000, "Фото за один почасовой запуск", "Остальные проверятся в следующий час."
+    )
+    photo_pad_ws_scan_enabled = models.BooleanField(
+        default=True,
+        verbose_name="Проверять фото сразу после загрузки",
+        help_text="Если выключить, фото проверит только почасовой запуск.",
+    )
+    photo_pad_ws_scan_flush_delay = _float_setting(
+        0.8,
+        0.1,
+        60,
+        "Пауза перед проверкой, с",
+        "Сколько ждать следующих фото, чтобы проверить их вместе.",
+    )
+    photo_pad_ws_scan_max_wait = _float_setting(
+        2.5,
+        0.1,
+        300,
+        "Ждать новых фото не дольше, с",
+        "После этого проверка начнётся, даже если фото продолжают приходить.",
+    )
+    photo_pad_ws_scan_max_items = _int_setting(
+        60, 1, 1000, "Фото в одной проверке не больше", "Остальные попадут в следующую проверку."
+    )
+    photo_pad_ws_scan_lock_ttl = _int_setting(
+        180, 10, 3600, "Не проверять фото повторно, с", "Защита от двойной проверки одного фото."
+    )
+    face_bootstrap_max_active_samples = _int_setting(
+        5,
+        0,
+        100,
+        "Эталонных фото на человека",
+        "Сколько снимков из регистрации лица участвует в сравнении.",
+    )
+    face_sample_dedupe_max_cos = _float_setting(
+        0.992,
+        0,
+        1,
+        "Эталон считается дубликатом от",
+        "Слишком похожий снимок не добавляется: нового в нём нет.",
+    )
+    face_runtime_include_face_samples = models.BooleanField(
+        default=True,
+        verbose_name="Использовать эталонные фото при сравнении",
+        help_text="Если выключить, останутся аватар и галерея.",
+    )
+    face_runtime_add_centroid_prototypes = models.BooleanField(
+        default=True,
+        verbose_name="Добавлять усреднённое лицо",
+        help_text="Сглаживает случайные неудачные снимки.",
+    )
+    face_runtime_centroid_min_rows = _int_setting(
+        2, 2, 100, "Фото для усреднения не меньше", "При меньшем числе фото лицо не усредняется."
+    )
+    face_training_include_lesson_attendance = models.BooleanField(
+        default=True,
+        verbose_name="Брать фото с занятий",
+        help_text="Фото с занятий пополняют галерею человека.",
+    )
+    face_training_lesson_attendance_max = _int_setting(
+        80, 0, 10000, "Фото с занятий на человека не больше", "0 означает не брать."
+    )
+    face_gallery_enrollment_pad_validate = models.BooleanField(
+        default=True,
+        verbose_name="Проверять подлинность фото",
+        help_text="Фото с экрана и распечатки не попадут в галерею.",
+    )
+    face_gallery_enrollment_pad_max_risk = _float_setting(
+        0.42, 0, 1, "Риск подделки не больше", "От 0 (точно настоящее) до 1 (точно подделка)."
+    )
+    face_gallery_enrollment_det_score_min = _float_setting(
+        0.45, 0, 1, "Уверенность, что на фото лицо, не меньше"
+    )
+    face_gallery_enrollment_face_area_ratio_min = _float_setting(
+        0.012, 0, 1, "Доля лица на фото не меньше"
+    )
+    face_gallery_enrollment_blur_min = _float_setting(
+        18.0, 0, 10000, "Резкость не меньше", "0 отключает проверку."
+    )
+    face_gallery_enrollment_brightness_min = _float_setting(
+        30.0, 0, 255, "Яркость не меньше", "От 0 (чёрный) до 255 (белый)."
+    )
+    face_gallery_enrollment_brightness_max = _float_setting(
+        232.0, 0, 255, "Яркость не больше", "255 отключает проверку."
+    )
+    face_gallery_enrollment_max_abs_yaw = _float_setting(
+        38.0, 0, 90, "Поворот головы на фото не больше, °"
+    )
+    face_gallery_enrollment_max_abs_pitch = _float_setting(
+        32.0, 0, 90, "Наклон головы на фото не больше, °"
+    )
+    face_gallery_attendance_min_anchor_cos = _float_setting(
+        0.54, 0, 1, "Сходство фото с занятия с эталоном не меньше"
+    )
+    face_gallery_attendance_min_no_anchor_count = _int_setting(
+        3, 1, 100, "Фото с занятий без эталона не меньше"
+    )
+    face_gallery_enrollment_min_centroid_cos = _float_setting(
+        0.46, 0, 1, "Сходство с усреднённым лицом не меньше"
+    )
+    face_gallery_real_dedupe_max_cos = _float_setting(0.9975, 0, 1, "Фото считается дубликатом от")
+    face_gallery_real_max_prototypes = _int_setting(
+        48, 1, 1000, "Фото в галерее на человека не больше"
+    )
+    face_gallery_real_meta_accepted_detail_limit = _int_setting(
+        48, 0, 10000, "Принятых фото в отчёте"
+    )
+    face_gallery_real_meta_rejected_detail_limit = _int_setting(
+        24, 0, 10000, "Отклонённых фото в отчёте"
+    )
+
+    class Meta:
+        verbose_name = "Настройки лиц и фото"
+        verbose_name_plural = "Настройки лиц и фото"
+
+
+class SystemSettings(SingletonSettings):
+    """Вход в систему, загрузка фото, озвучка, оформление админки."""
+
+    jwt_session_max_hours = _int_setting(
+        12, 1, 720, "Сеанс на сайте не дольше, ч", "После этого нужно войти заново."
+    )
+    staff_jwt_session_max_hours = _int_setting(
+        10,
+        1,
+        720,
+        "Сеанс сотрудника не дольше, ч",
+        "После этого сотрудник снова подтверждает лицо.",
+    )
+    staff_jwt_access_minutes = _int_setting(
+        15,
+        1,
+        1440,
+        "Токен сотрудника обновляется каждые, мин",
+        "Меньше: безопаснее, но больше запросов к серверу.",
+    )
+    staff_jwt_refresh_minutes = _int_setting(
+        120, 1, 43200, "Сотрудника без активности отключать через, мин"
+    )
+    staff_avatar_upload_max_mb = _int_setting(
+        12, 1, 50, "Фото профиля не больше, МБ", "Фото с телефона обычно 3–8 МБ."
+    )
+    staff_upload_max_megapixels = _int_setting(
+        36, 1, 200, "Фото не больше, мегапикселей", "Камера на 12 Мп даёт снимок 4000 × 3000."
+    )
+    staff_upload_jpeg_quality = _int_setting(
+        92,
+        1,
+        100,
+        "Качество сохранённых фото, %",
+        "Ниже 80 заметны искажения, и лицо распознаётся хуже.",
+    )
+    face_lab_edge_tts_voice_ru = models.CharField(
+        max_length=100,
+        default="ru-RU-SvetlanaNeural",
+        choices=(
+            ("ru-RU-SvetlanaNeural", "Светлана, женский"),
+            ("ru-RU-DmitryNeural", "Дмитрий, мужской"),
+        ),
+        verbose_name="Голос: русский",
+    )
+    face_lab_edge_tts_voice_kk = models.CharField(
+        max_length=100,
+        default="kk-KZ-AigulNeural",
+        choices=(
+            ("kk-KZ-AigulNeural", "Айгуль, женский"),
+            ("kk-KZ-DauletNeural", "Даулет, мужской"),
+        ),
+        verbose_name="Голос: казахский",
+    )
+    face_lab_edge_tts_voice_en = models.CharField(
+        max_length=100,
+        default="en-US-JennyNeural",
+        choices=(
+            ("en-US-JennyNeural", "Дженни, женский"),
+            ("en-US-AriaNeural", "Ария, женский"),
+            ("en-US-AvaNeural", "Ава, женский"),
+            ("en-US-GuyNeural", "Гай, мужской"),
+            ("en-US-AndrewNeural", "Эндрю, мужской"),
+        ),
+        verbose_name="Голос: английский",
+    )
+    admin_primary_color = models.CharField(
+        max_length=20,
+        default="teal",
+        choices=tuple(PALETTE_LABELS.items()),
+        verbose_name="Цвет админки",
+        help_text="Для тех, кто не выбрал свой цвет.",
+    )
+
+    def clean(self):
+        if self.staff_jwt_refresh_minutes < self.staff_jwt_access_minutes:
+            raise ValidationError(
+                {"staff_jwt_refresh_minutes": "Не может быть меньше срока обновления токена."}
+            )
+
+    class Meta:
+        verbose_name = "Системные настройки"
+        verbose_name_plural = "Системные настройки"
 
 
 class StaffAttendance(models.Model):

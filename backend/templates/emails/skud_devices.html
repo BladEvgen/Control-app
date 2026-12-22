@@ -6,12 +6,12 @@
 <meta http-equiv="X-UA-Compatible" content="IE=edge">
 <meta name="color-scheme" content="light">
 <meta name="supported-color-schemes" content="light">
-<title>Устройства СКУД изменились</title>
+<title>Проверьте устройства СКУД</title>
 <!--[if mso]><style>table,td,p,span{font-family:Arial,sans-serif!important}</style><![endif]-->
 </head>
 <body style="margin:0;padding:0;background-color:#f1f5f9;-webkit-text-size-adjust:100%;-ms-text-size-adjust:100%;">
 <div style="display:none;max-height:0;overflow:hidden;mso-hide:all;font-size:1px;line-height:1px;color:#f1f5f9;">
-Выгрузка за {{ day }}: изменений {{ total }}.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;
+Выгрузка за {{ day }}: устройств {{ total }}.&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;&#8199;&#847;
 </div>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" bgcolor="#f1f5f9" style="background-color:#f1f5f9;">
 <tr>
@@ -22,8 +22,7 @@
 <!-- Шапка: статус -->
 <tr>
 <td bgcolor="#1e293b" style="background-color:#1e293b;border-top:4px solid #f59e0b;border-radius:8px 8px 0 0;padding:24px 28px;font-family:{{ font }};">
-<p style="margin:0 0 8px 0;font-size:12px;line-height:16px;font-weight:600;letter-spacing:0.08em;text-transform:uppercase;color:#94a3b8;">Мониторинг КРМУ · СКУД</p>
-<h1 style="margin:0;font-size:22px;line-height:28px;font-weight:700;color:#ffffff;">Устройства СКУД изменились</h1>
+<h1 style="margin:0;font-size:22px;line-height:28px;font-weight:700;color:#ffffff;">Проверьте устройства СКУД</h1>
 <p style="margin:8px 0 0 0;font-size:15px;line-height:22px;color:#cbd5e1;">Выгрузка за {{ day }}</p>
 </td>
 </tr>
@@ -36,7 +35,7 @@
 {% for section in sections %}
 <td width="33%" align="center" valign="top" style="padding:18px 8px;{% if not forloop.first %}border-left:1px solid #e2e8f0;{% endif %}font-family:{{ font }};">
 <p style="margin:0;font-size:28px;line-height:34px;font-weight:700;color:{% if section.count %}{{ section.fg }}{% else %}#64748b{% endif %};">{{ section.count }}</p>
-<p style="margin:2px 0 0 0;font-size:12px;line-height:16px;font-weight:600;letter-spacing:0.06em;text-transform:uppercase;color:#64748b;">{{ section.label }}</p>
+<p style="margin:2px 0 0 0;font-size:12px;line-height:16px;font-weight:600;color:#64748b;">{{ section.label }}</p>
 </td>
 {% endfor %}
 </tr>
@@ -47,9 +46,9 @@
 <!-- Подробности -->
 <tr>
 <td bgcolor="#ffffff" style="background-color:#ffffff;padding:20px 28px 4px 28px;font-family:{{ font }};">
-<p style="margin:0;font-size:16px;line-height:24px;color:#334155;">Ночная выгрузка нашла расхождения между устройствами СКУД и настройками системы.</p>
+<p style="margin:0;font-size:16px;line-height:24px;color:#334155;">По проходам за день роль некоторых устройств вызывает вопросы. Система ничего не меняла: решение за вами.</p>
 {% for section in sections %}{% if section.rows %}
-<p style="margin:24px 0 6px 0;font-size:12px;line-height:16px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#334155;">{{ section.title }} <span style="color:#64748b;">({{ section.count }})</span></p>
+<p style="margin:24px 0 6px 0;font-size:12px;line-height:16px;font-weight:700;color:#334155;">{{ section.title }} <span style="color:#64748b;">({{ section.count }})</span></p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0" style="border-top:2px solid #1e293b;">
 {% for row in section.rows %}
 <tr>
@@ -74,19 +73,19 @@
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
 <tr>
 <td bgcolor="#f8fafc" style="background-color:#f8fafc;border:1px solid #e2e8f0;border-left:4px solid #1e293b;padding:16px 18px;">
-<p style="margin:0 0 10px 0;font-size:12px;line-height:16px;font-weight:700;letter-spacing:0.08em;text-transform:uppercase;color:#1e293b;">Что дальше</p>
+<p style="margin:0 0 10px 0;font-size:12px;line-height:16px;font-weight:700;color:#1e293b;">Что дальше</p>
 <table role="presentation" width="100%" cellpadding="0" cellspacing="0" border="0">
 <tr>
 <td width="22" valign="top" style="width:22px;padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#1e293b;">1.</td>
-<td valign="top" style="padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Ничего настраивать не нужно: роли устройств уже применены, приход и уход с этой выгрузки считаются по ним.</td>
+<td valign="top" style="padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Откройте в админке «Устройства СКУД» и назначьте роль. Если всё верно, ничего не делайте. Устройства без роли в приход и уход не входят.</td>
 </tr>
 <tr>
 <td width="22" valign="top" style="width:22px;padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#1e293b;">2.</td>
-<td valign="top" style="padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Если замену не ожидали, проверьте турникеты на месте. Полные серийники лежат в <span style="font-family:{{ mono }};color:#0f172a;">logs/app.log</span>, строка «SKUD devices changed».</td>
+<td valign="top" style="padding:0 0 8px 0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Если устройство молчит, проверьте его на месте.</td>
 </tr>
 <tr>
 <td width="22" valign="top" style="width:22px;padding:0;font-family:{{ font }};font-size:15px;line-height:22px;font-weight:700;color:#1e293b;">3.</td>
-<td valign="top" style="padding:0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Если устройство сменили в выходные, перевыгрузите дни замены: <span style="font-family:{{ mono }};color:#0f172a;">manage.py refetch_attendance --from ГГГГ-ММ-ДД --to ГГГГ-ММ-ДД</span>.</td>
+<td valign="top" style="padding:0;font-family:{{ font }};font-size:15px;line-height:22px;color:#334155;">Вчерашний день пересчитается сам. Более ранние дни пересчитайте по датам на той же странице.</td>
 </tr>
 </table>
 </td>
@@ -98,7 +97,7 @@
 <!-- Подвал -->
 <tr>
 <td bgcolor="#f8fafc" style="background-color:#f8fafc;border-top:1px solid #e2e8f0;border-radius:0 0 8px 8px;padding:16px 28px;font-family:{{ font }};">
-<p style="margin:0;font-size:12px;line-height:18px;color:#64748b;">Письмо отправлено автоматически после ночной выгрузки посещаемости. Серийники сокращены. Те же изменения придут повторно не раньше чем через неделю.</p>
+<p style="margin:0;font-size:12px;line-height:18px;color:#64748b;">Письмо отправлено автоматически после ночной выгрузки посещаемости. Серийники сокращены. О том же самом письмо придёт не раньше чем через неделю.</p>
 </td>
 </tr>
 

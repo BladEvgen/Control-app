@@ -79,6 +79,7 @@ from monitoring_app.capture_meta import SCHEMA as CAPTURE_SCHEMA
 from monitoring_app.capture_meta import SIGNAL_LABELS as CAPTURE_SIGNAL_LABELS
 from monitoring_app.capture_meta import SIGNAL_LEVELS as CAPTURE_SIGNAL_LEVELS
 from monitoring_app.capture_meta import capture_meta_payload
+from monitoring_app.conf import conf
 from monitoring_app.custom_jwt import (
     SESSION_START_CLAIM,
     STAFF_ID_CLAIM,
@@ -201,7 +202,7 @@ def _verify_attendance_write_signature(
         return None, _attendance_write_auth_failed()
 
     try:
-        ttl_seconds = max(1, int(getattr(settings, "ATTENDANCE_WRITE_HMAC_TTL_SECONDS", 300)))
+        ttl_seconds = max(1, int(conf.ATTENDANCE_WRITE_HMAC_TTL_SECONDS))
     except (TypeError, ValueError):
         ttl_seconds = 300
     if abs(int(time.time()) - request_timestamp) > ttl_seconds:
@@ -267,8 +268,15 @@ def _random_point_near_location(
 
 
 def _attendance_terminal_pools() -> dict[str, Any]:
-    pools = getattr(settings, "ATTENDANCE_API_TERMINAL_POOLS", {})
-    return pools if isinstance(pools, dict) else {}
+    """{корпус: {"entry"|"exit": [{"devSn", "areaName"}]}} по SkudDevice.manual_direction."""
+    pools: dict[str, Any] = {}
+    devices = models.SkudDevice.objects.exclude(manual_direction="")
+    for serial, area, direction in devices.values_list("serial", "area", "manual_direction"):
+        building = utils.resolve_area_family(area)
+        if building:
+            terminals = pools.setdefault(building, {}).setdefault(direction, [])
+            terminals.append({"devSn": serial, "areaName": area})
+    return pools
 
 
 def _pick_attendance_terminal(
@@ -8732,7 +8740,7 @@ def face_lab_bootstrap_status(request):
         return Response({"error": "Staff not found."}, status=status.HTTP_404_NOT_FOUND)
     qs = models.StaffFaceSample.objects.filter(staff=staff, is_active=True, is_trusted=True)
     angles = list(qs.values_list("angle", flat=True).distinct())
-    max_n = int(getattr(settings, "FACE_BOOTSTRAP_MAX_ACTIVE_SAMPLES", 5))
+    max_n = int(conf.FACE_BOOTSTRAP_MAX_ACTIVE_SAMPLES)
     req = (
         models.StaffFaceSample.ANGLE_FRONT,
         models.StaffFaceSample.ANGLE_LEFT,
@@ -8846,7 +8854,7 @@ def face_lab_save_face_sample(request):
             status=status.HTTP_400_BAD_REQUEST,
         )
 
-    dedupe_cos = float(getattr(settings, "FACE_SAMPLE_DEDUPE_MAX_COS", 0.992))
+    dedupe_cos = float(conf.FACE_SAMPLE_DEDUPE_MAX_COS)
     new_v = np.asarray(embedding, dtype=np.float64).reshape(-1)
     new_n = float(np.linalg.norm(new_v))
     new_v = new_v / max(new_n, 1e-10)
@@ -8873,7 +8881,7 @@ def face_lab_save_face_sample(request):
         bool(glasses_probe) if isinstance(glasses_probe, bool) else manual_with_glasses
     )
 
-    max_active = int(getattr(settings, "FACE_BOOTSTRAP_MAX_ACTIVE_SAMPLES", 5))
+    max_active = int(conf.FACE_BOOTSTRAP_MAX_ACTIVE_SAMPLES)
     fname = f"{staff.pin}_face_{angle}_{uuid.uuid4().hex[:10]}.jpg"
     with _db_atomic():
         models.StaffFaceSample.objects.filter(staff=staff, angle=angle, is_active=True).update(
@@ -9014,7 +9022,7 @@ def staff_avatar_upload(request, staff_pin: str):
             {"error": "Non-empty image file is required (field: image or avatar)."},
             status=status.HTTP_400_BAD_REQUEST,
         )
-    max_bytes = int(settings.STAFF_AVATAR_UPLOAD_MAX_BYTES)
+    max_bytes = conf.STAFF_AVATAR_UPLOAD_MAX_MB * 1024 * 1024
     if uploaded.size > max_bytes:
         return Response(
             {"error": f"File too large (max {max_bytes // (1024 * 1024)} MB)."},
@@ -9307,7 +9315,7 @@ def verify_staff_face(staff, staff_image) -> Response:
         pad_result = check_photo_bgr(new_image)
         liveness_payload: LivenessPayload = liveness_payload_from_pad_result(pad_result)
 
-        thr = settings.FACE_VERIFY_THRESHOLD
+        thr = conf.FACE_VERIFY_THRESHOLD
         _bk = (
             "mask_prototypes",
             "avatar_prototypes",
@@ -9892,7 +9900,7 @@ def staff_login(request):
         return _failed()
     result = verify_staff_face(staff, image)
     data = result.data or {}
-    replay = float(data.get("max_cosine") or 0) >= settings.STAFF_LOGIN_REPLAY_COSINE
+    replay = float(data.get("max_cosine") or 0) >= conf.STAFF_LOGIN_REPLAY_COSINE
     if result.status_code != 200 or not data.get("matched") or replay:
         staff_auth_logger.warning(
             "staff_login rejected pin=%s decision=%s replay=%s",
@@ -9927,7 +9935,7 @@ def staff_refresh(request):
     old.blacklist()
     started = int(old.get(SESSION_START_CLAIM) or 0)
     staff_id = old.get(STAFF_ID_CLAIM)
-    expired = time.time() - started > settings.STAFF_JWT_SESSION_MAX_HOURS * 3600
+    expired = time.time() - started > conf.STAFF_JWT_SESSION_MAX_HOURS * 3600
     if expired or not models.Staff.objects.filter(id=staff_id).exists():
         return Response(
             {"error": "Сессия закончилась — войдите по лицу заново"},

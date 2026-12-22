@@ -18,6 +18,8 @@ import cv2
 import numpy as np
 from django.conf import settings
 
+from monitoring_app.conf import conf
+
 logger = logging.getLogger(__name__)
 
 _SESSION_LOCK = threading.Lock()
@@ -163,7 +165,7 @@ def get_engine() -> Optional[FaceParsingEngine]:
     Lazy singleton. Повтор при следующем вызове, если файла ещё не было;
     после ошибки ONNX сессии — до перезапуска процесса не пытаемся снова.
     """
-    if not bool(getattr(settings, "FACE_PARSING_ENABLE", False)):
+    if not bool(conf.FACE_PARSING_ENABLE):
         return None
     if _RT.load_failed:
         return None
@@ -188,7 +190,7 @@ def get_engine() -> Optional[FaceParsingEngine]:
 
 
 def glasses_frac_threshold() -> float:
-    return float(getattr(settings, "FACE_PARSING_GLASSES_FRAC_MIN", 0.00035))
+    return float(conf.FACE_PARSING_GLASSES_FRAC_MIN)
 
 
 def probe_bgr(bgr: np.ndarray) -> dict[str, Any]:
@@ -198,7 +200,7 @@ def probe_bgr(bgr: np.ndarray) -> dict[str, Any]:
         "eyeglasses_likely": None,
         "eyeglasses_area_frac": None,
     }
-    if not bool(getattr(settings, "FACE_PARSING_USE_FOR_API", True)):
+    if not bool(conf.FACE_PARSING_USE_FOR_API):
         return out
     eng = get_engine()
     if eng is None or bgr is None or bgr.size == 0:

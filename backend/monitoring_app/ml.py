@@ -15,6 +15,7 @@ from django.db.models import Q
 from rest_framework.exceptions import ValidationError
 
 from monitoring_app import models
+from monitoring_app.conf import conf
 
 cv2 = cast(Any, importlib.import_module("cv2"))
 
@@ -234,7 +235,7 @@ def _staff_runtime_gallery_signature(staff: "models.Staff") -> str:
         mask_present = False
 
     face_sample_signatures: list[tuple[object, ...]] = []
-    if bool(getattr(settings, "FACE_RUNTIME_INCLUDE_FACE_SAMPLES", True)):
+    if bool(conf.FACE_RUNTIME_INCLUDE_FACE_SAMPLES):
         for row in _collect_trusted_staff_face_sample_records_for_staff(staff):
             p = str(row.get("path") or "")
             face_sample_signatures.append(
@@ -257,6 +258,9 @@ def _staff_runtime_gallery_signature(staff: "models.Staff") -> str:
         "mask_updated": mask_updated,
         "version": RUNTIME_GALLERY_CACHE_VERSION,
     }
+    centroid = (conf.FACE_RUNTIME_ADD_CENTROID_PROTOTYPES, conf.FACE_RUNTIME_CENTROID_MIN_ROWS)
+    if centroid != (True, 2):  # при исходных значениях готовый кэш галерей остаётся годным
+        payload["centroid"] = centroid
     return json.dumps(payload, ensure_ascii=True, sort_keys=True, separators=(",", ":"))
 
 
@@ -468,7 +472,7 @@ def load_image_from_memory(file):
 
 def _staff_upload_megapixel_guard(image_bgr: np.ndarray) -> None:
     h, w = int(image_bgr.shape[0]), int(image_bgr.shape[1])
-    max_mp = int(getattr(settings, "STAFF_UPLOAD_MAX_MEGAPIXELS", 36))
+    max_mp = int(conf.STAFF_UPLOAD_MAX_MEGAPIXELS)
     if h <= 0 or w <= 0:
         raise ValidationError("Некорректный размер изображения.")
     if h * w > max_mp * 1_000_000:
@@ -510,7 +514,7 @@ def reencode_bgr_to_canonical_jpeg_bytes(
     """
     Encode a BGR image as baseline JPEG — canonical on-disk format for staff uploads.
     """
-    q = quality if quality is not None else int(getattr(settings, "STAFF_UPLOAD_JPEG_QUALITY", 92))
+    q = quality if quality is not None else int(conf.STAFF_UPLOAD_JPEG_QUALITY)
     q = max(1, min(100, int(q)))
     ok, enc = cv2.imencode(".jpg", image_bgr, [int(cv2.IMWRITE_JPEG_QUALITY), q])
     if not ok or enc is None:
@@ -688,7 +692,7 @@ def _collect_readable_lesson_attendance_paths_for_staff(
     Returns:
         Up to ``FACE_TRAINING_LESSON_ATTENDANCE_MAX`` distinct readable paths.
     """
-    if not getattr(settings, "FACE_TRAINING_INCLUDE_LESSON_ATTENDANCE", True):
+    if not conf.FACE_TRAINING_INCLUDE_LESSON_ATTENDANCE:
         return []
     la = models.LessonAttendance
     la_manager = cast(Any, la).objects
@@ -705,7 +709,7 @@ def _collect_readable_lesson_attendance_paths_for_staff(
         .exclude(photo_manual_verdict=la.PHOTO_MANUAL_VERDICT_SUSPICIOUS)
         .order_by("-date_at", "-first_in", "-id")
     )
-    cap = max(0, int(getattr(settings, "FACE_TRAINING_LESSON_ATTENDANCE_MAX", 80)))
+    cap = max(0, int(conf.FACE_TRAINING_LESSON_ATTENDANCE_MAX))
     if cap == 0:
         return []
 
@@ -792,7 +796,7 @@ def _collect_trusted_staff_face_sample_records_for_staff(
     staff: "models.Staff",
 ) -> list[dict[str, object]]:
     """Active trusted Face Lab samples with metadata for runtime matching."""
-    cap = max(0, int(getattr(settings, "FACE_BOOTSTRAP_MAX_ACTIVE_SAMPLES", 5)))
+    cap = max(0, int(conf.FACE_BOOTSTRAP_MAX_ACTIVE_SAMPLES))
     if cap == 0:
         return []
     out: list[dict[str, object]] = []
@@ -903,8 +907,8 @@ def create_face_encoding_with_probe_meta(
         denom = float(max(1, h * w))
         face_ratio = float(area) / denom
 
-        min_det = float(getattr(settings, "FACE_VERIFY_PROBE_DET_SCORE_MIN", 0.35))
-        min_face = float(getattr(settings, "FACE_VERIFY_PROBE_FACE_AREA_RATIO_MIN", 0.008))
+        min_det = float(conf.FACE_VERIFY_PROBE_DET_SCORE_MIN)
+        min_face = float(conf.FACE_VERIFY_PROBE_FACE_AREA_RATIO_MIN)
         quality_pass = True
         qreasons: list[str] = []
         if det_f is not None and det_f < min_det:
@@ -918,8 +922,8 @@ def create_face_encoding_with_probe_meta(
         pose_meta = _face_pose_meta(face)
         yaw = pose_meta.get("pose_yaw")
         pitch = pose_meta.get("pose_pitch")
-        max_yaw = float(getattr(settings, "FACE_VERIFY_PROBE_MAX_ABS_YAW", 40.0))
-        max_pitch = float(getattr(settings, "FACE_VERIFY_PROBE_MAX_ABS_PITCH", 35.0))
+        max_yaw = float(conf.FACE_VERIFY_PROBE_MAX_ABS_YAW)
+        max_pitch = float(conf.FACE_VERIFY_PROBE_MAX_ABS_PITCH)
         if max_yaw > 0 and isinstance(yaw, (int, float)) and abs(float(yaw)) > max_yaw:
             quality_pass = False
             qreasons.append("face_yaw_too_large")
@@ -978,50 +982,46 @@ def _gallery_enrollment_quality_reject_reasons(
         reasons.append("no_face")
         return reasons
 
-    checks: tuple[tuple[str, str, str, float], ...] = (
+    checks: tuple[tuple[str, str, str], ...] = (
         (
             "det_score",
             "FACE_GALLERY_ENROLLMENT_DET_SCORE_MIN",
             "gallery_low_det_score",
-            0.45,
         ),
         (
             "face_area_ratio",
             "FACE_GALLERY_ENROLLMENT_FACE_AREA_RATIO_MIN",
             "gallery_small_face",
-            0.012,
         ),
         (
             "blur_laplacian_var",
             "FACE_GALLERY_ENROLLMENT_BLUR_MIN",
             "gallery_blurry_face",
-            18.0,
         ),
         (
             "brightness_mean",
             "FACE_GALLERY_ENROLLMENT_BRIGHTNESS_MIN",
             "gallery_too_dark",
-            30.0,
         ),
     )
-    for meta_key, setting_name, reason, default in checks:
+    for meta_key, setting_name, reason in checks:
         value = _gallery_meta_float(meta, meta_key)
-        minimum = float(getattr(settings, setting_name, default))
+        minimum = float(getattr(conf, setting_name))
         if minimum > 0 and value is not None and value < minimum:
             reasons.append(reason)
 
     bright = _gallery_meta_float(meta, "brightness_mean")
-    max_brightness = float(getattr(settings, "FACE_GALLERY_ENROLLMENT_BRIGHTNESS_MAX", 232.0))
+    max_brightness = float(conf.FACE_GALLERY_ENROLLMENT_BRIGHTNESS_MAX)
     if max_brightness < 255 and bright is not None and bright > max_brightness:
         reasons.append("gallery_too_bright")
 
     yaw = _gallery_meta_float(meta, "pose_yaw")
-    max_yaw = float(getattr(settings, "FACE_GALLERY_ENROLLMENT_MAX_ABS_YAW", 38.0))
+    max_yaw = float(conf.FACE_GALLERY_ENROLLMENT_MAX_ABS_YAW)
     if max_yaw > 0 and yaw is not None and abs(yaw) > max_yaw:
         reasons.append("gallery_yaw_too_large")
 
     pitch = _gallery_meta_float(meta, "pose_pitch")
-    max_pitch = float(getattr(settings, "FACE_GALLERY_ENROLLMENT_MAX_ABS_PITCH", 32.0))
+    max_pitch = float(conf.FACE_GALLERY_ENROLLMENT_MAX_ABS_PITCH)
     if max_pitch > 0 and pitch is not None and abs(pitch) > max_pitch:
         reasons.append("gallery_pitch_too_large")
     return reasons
@@ -1057,7 +1057,7 @@ def _gallery_pad_reject_reasons(
     *,
     trusted_source: bool = False,
 ) -> tuple[list[str], dict[str, object]]:
-    if not bool(getattr(settings, "FACE_GALLERY_ENROLLMENT_PAD_VALIDATE", True)):
+    if not bool(conf.FACE_GALLERY_ENROLLMENT_PAD_VALIDATE):
         return [], {"pad_skipped": True}
 
     try:
@@ -1071,7 +1071,7 @@ def _gallery_pad_reject_reasons(
     trust = getattr(pad, "trust_confirmed", None)
     risk = float(getattr(pad, "risk_score", 0.0) or 0.0)
     tags = list(getattr(pad, "tags", []) or [])
-    max_risk = float(getattr(settings, "FACE_GALLERY_ENROLLMENT_PAD_MAX_RISK", 0.42))
+    max_risk = float(conf.FACE_GALLERY_ENROLLMENT_PAD_MAX_RISK)
     reasons: list[str] = []
     if status != STATUS_CLEAN:
         reasons.append(f"gallery_pad_{status or 'unknown'}")
@@ -1118,7 +1118,7 @@ def create_vetted_gallery_embeddings_from_images(
     trusted anchor set (avatar / StaffFaceSample), then de-duplicated.
     """
     if run_pad is None:
-        run_pad = bool(getattr(settings, "FACE_GALLERY_ENROLLMENT_PAD_VALIDATE", True))
+        run_pad = bool(conf.FACE_GALLERY_ENROLLMENT_PAD_VALIDATE)
 
     records = [_gallery_source_record(src) for src in image_sources]
     accepted: list[dict[str, object]] = []
@@ -1203,7 +1203,7 @@ def create_vetted_gallery_embeddings_from_images(
     if anchors:
         anchor_mat = np.vstack(anchors)
         anchor_centroid = _normalized_centroid_row(anchor_mat)
-        min_anchor = float(getattr(settings, "FACE_GALLERY_ATTENDANCE_MIN_ANCHOR_COS", 0.54))
+        min_anchor = float(conf.FACE_GALLERY_ATTENDANCE_MIN_ANCHOR_COS)
         if anchor_centroid is not None and min_anchor > 0:
             kept: list[dict[str, object]] = []
             for item in accepted:
@@ -1224,9 +1224,7 @@ def create_vetted_gallery_embeddings_from_images(
                 kept.append(item)
             accepted = kept
     else:
-        min_no_anchor = max(
-            1, int(getattr(settings, "FACE_GALLERY_ATTENDANCE_MIN_NO_ANCHOR_COUNT", 3))
-        )
+        min_no_anchor = max(1, int(conf.FACE_GALLERY_ATTENDANCE_MIN_NO_ANCHOR_COUNT))
         attendance_count = sum(1 for item in accepted if str(item["source"]) in attendance_sources)
         if attendance_count and attendance_count < min_no_anchor:
             kept = []
@@ -1251,7 +1249,7 @@ def create_vetted_gallery_embeddings_from_images(
     if len(accepted) >= 3:
         mat_for_centroid = np.vstack([cast(np.ndarray, item["embedding"]) for item in accepted])
         centroid = _normalized_centroid_row(mat_for_centroid)
-        min_centroid = float(getattr(settings, "FACE_GALLERY_ENROLLMENT_MIN_CENTROID_COS", 0.46))
+        min_centroid = float(conf.FACE_GALLERY_ENROLLMENT_MIN_CENTROID_COS)
         if centroid is not None and min_centroid > 0:
             kept = []
             for item in accepted:
@@ -1271,8 +1269,8 @@ def create_vetted_gallery_embeddings_from_images(
                 kept.append(item)
             accepted = kept
 
-    dedupe_max = float(getattr(settings, "FACE_GALLERY_REAL_DEDUPE_MAX_COS", 0.9975))
-    cap = max(1, int(getattr(settings, "FACE_GALLERY_REAL_MAX_PROTOTYPES", 48)))
+    dedupe_max = float(conf.FACE_GALLERY_REAL_DEDUPE_MAX_COS)
+    cap = max(1, int(conf.FACE_GALLERY_REAL_MAX_PROTOTYPES))
     source_priority = {
         "avatar": 0,
         "staff_face_sample": 1,
@@ -1411,10 +1409,10 @@ def _add_runtime_centroid_prototypes(
     source_blocks: list[tuple[str, np.ndarray]],
 ) -> tuple[list[np.ndarray], int]:
     """Add stable template aggregates, inspired by set/template face matching."""
-    if not bool(getattr(settings, "FACE_RUNTIME_ADD_CENTROID_PROTOTYPES", True)):
+    if not bool(conf.FACE_RUNTIME_ADD_CENTROID_PROTOTYPES):
         return [], 0
 
-    min_rows = max(2, int(getattr(settings, "FACE_RUNTIME_CENTROID_MIN_ROWS", 2)))
+    min_rows = max(2, int(conf.FACE_RUNTIME_CENTROID_MIN_ROWS))
     out: list[np.ndarray] = []
 
     all_rows: list[np.ndarray] = []
@@ -1522,7 +1520,7 @@ def build_runtime_gallery_embeddings(
     except Exception as e:
         logger.warning("Avatar embedding for runtime gallery skipped for %s: %s", staff.pin, e)
 
-    if bool(getattr(settings, "FACE_RUNTIME_INCLUDE_FACE_SAMPLES", True)):
+    if bool(conf.FACE_RUNTIME_INCLUDE_FACE_SAMPLES):
         sample_rows: list[np.ndarray] = []
         for sample in _collect_trusted_staff_face_sample_records_for_staff(staff):
             p = str(sample.get("path") or "")
@@ -1665,7 +1663,7 @@ def verify_staff_face_embedding_score(
 
     p = _l2_normalize_embedding_rows(np.asarray(probe_embedding, dtype=np.float64).reshape(1, -1))
     score = float(np.max(gal @ p[0]))
-    thr = settings.FACE_VERIFY_THRESHOLD
+    thr = conf.FACE_VERIFY_THRESHOLD
     meta: dict[str, Any] = {
         "gallery_templates": int(gal.shape[0]),
         "gallery_breakdown": dict(gallery_breakdown),
@@ -1686,7 +1684,7 @@ def _apply_impostor_gap_guard(
     """Reject high absolute matches when another staff member is nearly as close."""
     meta["impostor_guard_checked"] = False
     meta["impostor_ambiguous"] = False
-    if not bool(getattr(settings, "FACE_VERIFY_IMPOSTOR_GAP_ENABLE", True)):
+    if not bool(conf.FACE_VERIFY_IMPOSTOR_GAP_ENABLE):
         meta["impostor_guard_disabled"] = True
         return
 
@@ -1724,8 +1722,8 @@ def _apply_impostor_gap_guard(
     nearest_owner = owners[best_global]
     nearest_score = float(sims[best_local])
     gap = float(claimed_score - nearest_score)
-    gap_min = settings.FACE_VERIFY_IMPOSTOR_GAP_MIN
-    other_min = settings.FACE_VERIFY_THRESHOLD
+    gap_min = conf.FACE_VERIFY_IMPOSTOR_GAP_MIN
+    other_min = conf.FACE_VERIFY_THRESHOLD
     ambiguous = nearest_score >= other_min and gap < gap_min
 
     meta.update(
@@ -1758,8 +1756,8 @@ def _classify_runtime_gallery_matches(
     Returns:
         Recognized staff rows and unknown face rows.
     """
-    thr = settings.FACE_RECOGNITION_THRESHOLD
-    gap_min = settings.FACE_RECOGNITION_MIN_NEIGHBOR_GAP
+    thr = conf.FACE_RECOGNITION_THRESHOLD
+    gap_min = conf.FACE_RECOGNITION_MIN_NEIGHBOR_GAP
 
     recognized_staff: list[dict[str, Any]] = []
     unknown_faces: list[dict[str, Any]] = []
@@ -1825,7 +1823,7 @@ def recognize_faces_in_image(image_file):
         load_face_engine()
         img = load_image_from_memory(image_file)
         faces = detect_faces(img)
-        min_face = float(getattr(settings, "FACE_VERIFY_PROBE_FACE_AREA_RATIO_MIN", 0.008))
+        min_face = float(conf.FACE_VERIFY_PROBE_FACE_AREA_RATIO_MIN)
         frame_area = float(max(1, int(img.shape[0]) * int(img.shape[1])))
         faces = [f for f in faces if _bbox_area(f.bbox) / frame_area >= min_face]
 

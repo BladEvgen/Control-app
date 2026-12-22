@@ -26,6 +26,8 @@ import cv2
 import numpy as np
 from django.conf import settings
 
+from monitoring_app.conf import conf
+
 logger = logging.getLogger(__name__)
 
 PAD_MODEL_VERSION = "pad_clip_v2"
@@ -88,7 +90,7 @@ class PadResult:
 
 def normalize_device(device: Optional[str] = None) -> str:
     """Normalize the torch device hint to ``auto``, ``cpu`` or ``cuda``."""
-    configured = device or getattr(settings, "PHOTO_PAD_DEVICE", DEVICE_AUTO) or DEVICE_AUTO
+    configured = device or conf.PHOTO_PAD_DEVICE or DEVICE_AUTO
     normalized = str(configured).strip().lower()
     return normalized if normalized in DEVICE_VALUES else DEVICE_AUTO
 

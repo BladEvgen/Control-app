@@ -18,9 +18,11 @@ from .cache_conf import (
     invalidate_attendance_scope,
     invalidate_cache,
     invalidate_cache_pattern,
+    invalidate_staff_attendance_caches,
     invalidate_staff_detail_for_department,
     invalidate_staff_detail_for_pin,
 )
+from .conf import conf
 from .lesson_locations_conf import (
     CLASS_LOCATION_ACCEPTANCE_RADII_CACHE_KEY,
     CLASS_LOCATION_CACHE_VERSION_KEY,
@@ -33,11 +35,14 @@ from .models import (
     AttendanceSettings,
     ChildDepartment,
     ClassLocation,
+    FaceSettings,
     LessonAttendance,
     LessonAttendanceCaptureMeta,
     PublicHoliday,
+    SkudDevice,
     Staff,
     StaffAttendance,
+    SystemSettings,
 )
 
 logger = logging.getLogger(__name__)
@@ -183,10 +188,53 @@ def send_deleted_photo(sender, instance, **kwargs):
 
 
 @receiver(post_save, sender=AttendanceSettings)
+@receiver(post_save, sender=FaceSettings)
+@receiver(post_save, sender=SystemSettings)
+def refresh_conf(sender, **kwargs):
+    """Новые настройки видны этому процессу сразу, остальным — после commit."""
+    _ = sender
+    _ = kwargs
+    conf.clear()
+    transaction.on_commit(conf.publish)
+
+
+@receiver(post_save, sender=AttendanceSettings)
+def apply_attendance_settings(sender, instance, **kwargs):
+    """Отчёты сразу считаются по новым правилам: сброс кэша, при нужде пересчёт вчера."""
+    _ = sender
+    _ = kwargs
+    if not instance.changed_fields:
+        return
+    transaction.on_commit(invalidate_staff_attendance_caches)
+    if instance.changed_fields & {
+        "attendance_repeat_tap_seconds",
+        "attendance_ambiguous_exit_grace_minutes",
+    }:
+        _schedule_recalc()
+
+
+@receiver([post_save, post_delete], sender=SkudDevice)
+def recalc_on_role_change(sender, instance, **kwargs):
+    """Роль поменяли по одной или списком — один общий пересчёт вчерашнего дня."""
+    _ = sender
+    deleted = "created" not in kwargs
+    if instance.role if deleted else instance.role_changed:
+        _schedule_recalc()
+
+
+def _schedule_recalc():
+    from .tasks import schedule_attendance_recalc
+
+    transaction.on_commit(schedule_attendance_recalc)
+
+
+@receiver(post_save, sender=AttendanceSettings)
 def rebuild_attendance_report_on_mode_change(sender, instance, **kwargs):
     """Смена режима «только турникеты» → фоновый пересчёт отчётных полей из report_variants."""
     _ = sender
     _ = kwargs
+    if "turnstile_only" not in instance.changed_fields:
+        return
     from .tasks import rebuild_staff_attendance_report
 
     mode = "turnstile" if instance.turnstile_only else "all"

@@ -5,7 +5,6 @@ import logging
 from urllib.parse import quote
 
 import edge_tts
-from django.conf import settings
 from django.core.cache import cache
 from django.http import HttpResponse
 from rest_framework import status
@@ -17,6 +16,8 @@ from rest_framework.decorators import (
 from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework_simplejwt.authentication import JWTAuthentication
+
+from monitoring_app.conf import conf
 
 logger = logging.getLogger(__name__)
 
@@ -96,11 +97,7 @@ _CACHE_TTL = 60 * 60 * 24 * 30
 
 
 def _voice_for_lang(lang: str) -> str:
-    if lang == "kk":
-        return getattr(settings, "FACE_LAB_EDGE_TTS_VOICE_KK", "") or "kk-KZ-AigulNeural"
-    if lang == "en":
-        return getattr(settings, "FACE_LAB_EDGE_TTS_VOICE_EN", "") or "en-US-JennyNeural"
-    return getattr(settings, "FACE_LAB_EDGE_TTS_VOICE_RU", "") or "ru-RU-SvetlanaNeural"
+    return getattr(conf, f"FACE_LAB_EDGE_TTS_VOICE_{lang.upper()}")
 
 
 async def _edge_tts_mp3_async(text: str, voice: str) -> bytes:
@@ -119,6 +116,17 @@ def _edge_tts_mp3(text: str, voice: str) -> bytes:
     return asyncio.run(_edge_tts_mp3_async(text, voice))
 
 
+def phrase_mp3(phase: str, lang: str, voice: str) -> bytes:
+    """MP3 фразы; голос входит в ключ, поэтому его смена слышна сразу."""
+    cache_key = f"{_CACHE_PREFIX}:{phase}:{lang}:{voice}"
+    audio = cache.get(cache_key)
+    if not audio:
+        audio = _edge_tts_mp3(FACE_LAB_TTS_PHRASES[phase][lang], voice)
+        if audio:
+            cache.set(cache_key, audio, timeout=_CACHE_TTL)
+    return audio
+
+
 @api_view(["GET"])
 @authentication_classes([JWTAuthentication])
 @permission_classes([IsAuthenticated])
@@ -133,21 +141,14 @@ def face_lab_tts_view(request):
         )
 
     text = FACE_LAB_TTS_PHRASES[phase][lang]
-    cache_key = f"{_CACHE_PREFIX}:{phase}:{lang}"
-
-    audio = cache.get(cache_key)
-    if audio is None:
-        voice = _voice_for_lang(lang)
-        try:
-            audio = _edge_tts_mp3(text, voice)
-        except Exception:
-            logger.exception("face_lab_tts_view: edge-tts failed for %s/%s", phase, lang)
-            return Response(
-                {"error": "TTS synthesis failed."},
-                status=status.HTTP_502_BAD_GATEWAY,
-            )
-        if audio:
-            cache.set(cache_key, audio, timeout=_CACHE_TTL)
+    try:
+        audio = phrase_mp3(phase, lang, _voice_for_lang(lang))
+    except Exception:
+        logger.exception("face_lab_tts_view: edge-tts failed for %s/%s", phase, lang)
+        return Response(
+            {"error": "TTS synthesis failed."},
+            status=status.HTTP_502_BAD_GATEWAY,
+        )
 
     if not audio:
         return Response(
@@ -156,6 +157,6 @@ def face_lab_tts_view(request):
         )
 
     response = HttpResponse(audio, content_type="audio/mpeg")
-    response["Cache-Control"] = "private, max-age=86400"
+    response["Cache-Control"] = "private, max-age=300"
     response["X-Tts-Text"] = quote(text)
     return response

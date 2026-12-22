@@ -718,18 +718,12 @@ class DataImportApiTests(TestCase):
 
 
 def seed_device_roles():
-    """Роли турникетов Абылайхана, как их выучила бы выгрузка."""
-    from monitoring_app.models import AttendanceSettings
+    """Турникеты Абылайхана и выход через ЦОС."""
+    from monitoring_app.models import SkudDevice
 
-    AttendanceSettings.objects.update_or_create(
-        pk=1,
-        defaults={
-            "device_roles": {
-                "CN3R230260002": {"role": "entry", "learned": "2026-12-31"},
-                "CN3R230260001": {"role": "exit", "learned": "2026-12-31"},
-            }
-        },
-    )
+    SkudDevice.objects.create(serial="CN3R230260002", role="entry")
+    SkudDevice.objects.create(serial="CN3R230260001", role="exit")
+    SkudDevice.objects.create(serial="QJT3244400440", role="bridge_exit")
 
 
 class AttendanceFetcherAggregationTests(TestCase):

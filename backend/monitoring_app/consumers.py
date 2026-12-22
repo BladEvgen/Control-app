@@ -6,11 +6,11 @@ from typing import Any
 
 from asgiref.sync import async_to_sync, sync_to_async
 from channels.generic.websocket import AsyncJsonWebsocketConsumer
-from django.conf import settings
 from django.core.cache import cache
 from django.utils import timezone
 
 from monitoring_app import models
+from monitoring_app.conf import conf
 from monitoring_app.photo_ws_broadcast import (
     iter_photo_live_update_id_chunks,
     sanitize_photo_group_name,
@@ -24,10 +24,6 @@ PHOTO_UPDATE_FLUSH_DELAY = 0.6
 PHOTO_UPDATE_MAX_WAIT = 2.0
 PHOTO_UPDATE_MAX_ITEMS_PER_MESSAGE = 200
 PHOTO_WS_PROTOCOL = "v2"
-PAD_SCAN_DEFAULT_FLUSH_DELAY = 0.8
-PAD_SCAN_DEFAULT_MAX_WAIT = 2.5
-PAD_SCAN_DEFAULT_MAX_ITEMS = 60
-PAD_SCAN_DEFAULT_LOCK_TTL = 180
 STATE_SNAPSHOT = "SNAPSHOT"
 STATE_CREATED_NO_PHOTO = "CREATED_NO_PHOTO"
 STATE_PHOTO_ATTACHED = "PHOTO_ATTACHED"
@@ -57,89 +53,9 @@ class PhotoConsumer(AsyncJsonWebsocketConsumer):
         self._pad_scan_queue: dict[int, float] = {}
         self._pad_scan_task = None
         self._pad_last_event_ts = 0.0
-        self._pad_device = "auto"
         self._send_legacy_photos = True
         self._risk_only = False
         self._visible_ids: set[int] = set()
-        self._pad_scan_enabled = self._parse_bool_setting(
-            getattr(settings, "PHOTO_PAD_WS_SCAN_ENABLED", True),
-            default=True,
-        )
-        self._pad_scan_flush_delay = self._parse_float_setting(
-            getattr(
-                settings,
-                "PHOTO_PAD_WS_SCAN_FLUSH_DELAY",
-                PAD_SCAN_DEFAULT_FLUSH_DELAY,
-            ),
-            default=PAD_SCAN_DEFAULT_FLUSH_DELAY,
-            minimum=0.1,
-        )
-        self._pad_scan_max_wait = self._parse_float_setting(
-            getattr(
-                settings,
-                "PHOTO_PAD_WS_SCAN_MAX_WAIT",
-                PAD_SCAN_DEFAULT_MAX_WAIT,
-            ),
-            default=PAD_SCAN_DEFAULT_MAX_WAIT,
-            minimum=self._pad_scan_flush_delay,
-        )
-        self._pad_scan_max_items = self._parse_int_setting(
-            getattr(
-                settings,
-                "PHOTO_PAD_WS_SCAN_MAX_ITEMS",
-                PAD_SCAN_DEFAULT_MAX_ITEMS,
-            ),
-            default=PAD_SCAN_DEFAULT_MAX_ITEMS,
-            minimum=1,
-        )
-        self._pad_scan_lock_ttl = self._parse_int_setting(
-            getattr(
-                settings,
-                "PHOTO_PAD_WS_SCAN_LOCK_TTL",
-                PAD_SCAN_DEFAULT_LOCK_TTL,
-            ),
-            default=PAD_SCAN_DEFAULT_LOCK_TTL,
-            minimum=10,
-        )
-        try:
-            from monitoring_app.photo_pad import normalize_device
-
-            self._pad_device = normalize_device(getattr(settings, "PHOTO_PAD_DEVICE", "auto"))
-        except Exception as exc:
-            logger.warning(
-                "Failed to initialize PAD runtime settings for PhotoConsumer: %s",
-                exc,
-            )
-            self._pad_scan_enabled = False
-
-    @staticmethod
-    def _parse_bool_setting(value: Any, *, default: bool) -> bool:
-        if value is None:
-            return default
-        if isinstance(value, bool):
-            return value
-        normalized = str(value).strip().lower()
-        if normalized in {"1", "true", "yes", "y", "on"}:
-            return True
-        if normalized in {"0", "false", "no", "n", "off"}:
-            return False
-        return default
-
-    @staticmethod
-    def _parse_int_setting(value: Any, *, default: int, minimum: int) -> int:
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError):
-            parsed = default
-        return max(minimum, parsed)
-
-    @staticmethod
-    def _parse_float_setting(value: Any, *, default: float, minimum: float) -> float:
-        try:
-            parsed = float(value)
-        except (TypeError, ValueError):
-            parsed = default
-        return max(minimum, parsed)
 
     async def _heartbeat_loop(self):
         """Периодическая отправка heartbeat для поддержания соединения."""
@@ -653,7 +569,7 @@ class PhotoConsumer(AsyncJsonWebsocketConsumer):
                 self._photo_flush_task = None
 
     def _is_pad_scan_candidate(self, photo_payload: dict[str, Any]) -> bool:
-        if not self._pad_scan_enabled:
+        if not conf.PHOTO_PAD_WS_SCAN_ENABLED:
             return False
         if not bool(photo_payload.get("hasPhoto")):
             return False
@@ -685,7 +601,7 @@ class PhotoConsumer(AsyncJsonWebsocketConsumer):
         }
 
     def _queue_pad_scan_ids(self, attendance_ids: list[int]) -> None:
-        if not self._pad_scan_enabled or not attendance_ids:
+        if not conf.PHOTO_PAD_WS_SCAN_ENABLED or not attendance_ids:
             return
         loop = asyncio.get_running_loop()
         now = loop.time()
@@ -706,16 +622,19 @@ class PhotoConsumer(AsyncJsonWebsocketConsumer):
         loop = asyncio.get_running_loop()
         started_at = loop.time()
         while True:
-            await asyncio.sleep(self._pad_scan_flush_delay)
+            await asyncio.sleep(conf.PHOTO_PAD_WS_SCAN_FLUSH_DELAY)
             now = loop.time()
             quiet_for = now - self._pad_last_event_ts
             waited = now - started_at
-            if quiet_for >= self._pad_scan_flush_delay or waited >= self._pad_scan_max_wait:
+            if (
+                quiet_for >= conf.PHOTO_PAD_WS_SCAN_FLUSH_DELAY
+                or waited >= conf.PHOTO_PAD_WS_SCAN_MAX_WAIT
+            ):
                 break
         await self._flush_pad_scan()
 
     async def _flush_pad_scan(self) -> None:
-        if not self._pad_scan_enabled:
+        if not conf.PHOTO_PAD_WS_SCAN_ENABLED:
             self._pad_scan_queue.clear()
             self._pad_scan_task = None
             return
@@ -723,7 +642,7 @@ class PhotoConsumer(AsyncJsonWebsocketConsumer):
             self._pad_scan_task = None
             return
 
-        batch_ids = list(self._pad_scan_queue.keys())[: self._pad_scan_max_items]
+        batch_ids = list(self._pad_scan_queue.keys())[: conf.PHOTO_PAD_WS_SCAN_MAX_ITEMS]
         for attendance_id in batch_ids:
             self._pad_scan_queue.pop(attendance_id, None)
 
@@ -784,12 +703,12 @@ class PhotoConsumer(AsyncJsonWebsocketConsumer):
 
             acquired = acquire_lesson_attendance_pad_lock(
                 record.id,
-                ttl=self._pad_scan_lock_ttl,
+                ttl=conf.PHOTO_PAD_WS_SCAN_LOCK_TTL,
             )
             if not acquired:
                 continue
             try:
-                result = check_photo(image_path=image_path, device=self._pad_device)
+                result = check_photo(image_path=image_path, device=conf.PHOTO_PAD_DEVICE)
             except Exception:
                 logger.exception(
                     "PAD websocket scan failed for id=%s path=%s",

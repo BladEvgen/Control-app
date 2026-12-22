@@ -1,4 +1,3 @@
-import json
 import os
 import socket
 import sys
@@ -23,160 +22,11 @@ FRONTEND_DIR = BASE_DIR.parent / "frontend"
 load_dotenv(BASE_DIR / ".env")
 
 
-def _csv_env_frozenset(name: str, default: str) -> frozenset[str]:
-    """Parse comma-separated env var into a normalized frozenset."""
-    return frozenset(item.strip() for item in os.getenv(name, default).split(",") if item.strip())
-
-
-def _int_env(name: str, default: int) -> int:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return int(raw)
-    except (TypeError, ValueError):
-        return default
-
-
-def _float_env(name: str, default: float) -> float:
-    raw = os.getenv(name)
-    if raw is None:
-        return default
-    try:
-        return float(raw)
-    except (TypeError, ValueError):
-        return default
-
-
-def _json_env_dict(name: str, default: str = "{}") -> dict:
-    raw = os.getenv(name, default)
-    if raw is None or not str(raw).strip():
-        return {}
-    try:
-        parsed = json.loads(raw)
-    except (TypeError, ValueError):
-        return {}
-    return parsed if isinstance(parsed, dict) else {}
-
-
-def _jwt_lifetime_minutes(env_name: str, debug_minutes: int, prod_minutes: int) -> int:
-    """JWT lifetime in minutes; env override for long-lived browser sessions (security tradeoff)."""
-    raw = os.getenv(env_name)
-    if raw is None or not str(raw).strip():
-        return debug_minutes if DEBUG else prod_minutes
-    try:
-        return max(1, int(raw))
-    except (TypeError, ValueError):
-        return debug_minutes if DEBUG else prod_minutes
-
 
 # Посещаемость
 DAYS = 1
-ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS = _csv_env_frozenset(
-    "ATTENDANCE_AMBIGUOUS_EXIT_DEVICE_SNS",
-    "QJT3244400440",
-)
-ATTENDANCE_REENTRY_DEVICE_SNS = _csv_env_frozenset(
-    "ATTENDANCE_REENTRY_DEVICE_SNS",
-    "COVS222560013",
-)
-# Повторный проход через то же устройство в пределах N секунд — двойное прикладывание
-# карты, а не новое движение (иначе 07:05 + 07:06 на турникете = «вошёл и вышел»).
-ATTENDANCE_REPEAT_TAP_SECONDS = _int_env("ATTENDANCE_REPEAT_TAP_SECONDS", 120)
-ATTENDANCE_AMBIGUOUS_EXIT_GRACE_MINUTES = int(
-    os.getenv("ATTENDANCE_AMBIGUOUS_EXIT_GRACE_MINUTES", "45")
-)
 ATTENDANCE_WRITE_HMAC_SECRET = os.getenv("ATTENDANCE_WRITE_HMAC_SECRET", "").strip()
-ATTENDANCE_WRITE_HMAC_TTL_SECONDS = _int_env("ATTENDANCE_WRITE_HMAC_TTL_SECONDS", 300)
-ATTENDANCE_API_TERMINAL_POOLS = _json_env_dict("ATTENDANCE_API_TERMINAL_POOLS")
-FACE_VERIFY_THRESHOLD = float(os.getenv("FACE_VERIFY_THRESHOLD", "0.50"))
-FACE_RECOGNITION_THRESHOLD = float(os.getenv("FACE_RECOGNITION_THRESHOLD", "0.50"))
-FACE_RECOGNITION_MIN_NEIGHBOR_GAP = float(os.getenv("FACE_RECOGNITION_MIN_NEIGHBOR_GAP", "0.05"))
-FACE_RUNTIME_INCLUDE_FACE_SAMPLES = os.getenv(
-    "FACE_RUNTIME_INCLUDE_FACE_SAMPLES", "1"
-).strip().lower() in ("1", "true", "yes", "on")
-FACE_RUNTIME_ADD_CENTROID_PROTOTYPES = os.getenv(
-    "FACE_RUNTIME_ADD_CENTROID_PROTOTYPES", "1"
-).strip().lower() in ("1", "true", "yes", "on")
-FACE_RUNTIME_CENTROID_MIN_ROWS = int(os.getenv("FACE_RUNTIME_CENTROID_MIN_ROWS", "2"))
-FACE_TRAINING_INCLUDE_LESSON_ATTENDANCE = os.getenv(
-    "FACE_TRAINING_INCLUDE_LESSON_ATTENDANCE", "1"
-).strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
-FACE_TRAINING_LESSON_ATTENDANCE_MAX = int(os.getenv("FACE_TRAINING_LESSON_ATTENDANCE_MAX", "80"))
-FACE_GALLERY_ENROLLMENT_PAD_VALIDATE = os.getenv(
-    "FACE_GALLERY_ENROLLMENT_PAD_VALIDATE", "1"
-).strip().lower() in ("1", "true", "yes", "on")
-FACE_GALLERY_ENROLLMENT_PAD_MAX_RISK = float(
-    os.getenv("FACE_GALLERY_ENROLLMENT_PAD_MAX_RISK", "0.42")
-)
-FACE_GALLERY_ENROLLMENT_DET_SCORE_MIN = float(
-    os.getenv("FACE_GALLERY_ENROLLMENT_DET_SCORE_MIN", "0.45")
-)
-FACE_GALLERY_ENROLLMENT_FACE_AREA_RATIO_MIN = float(
-    os.getenv("FACE_GALLERY_ENROLLMENT_FACE_AREA_RATIO_MIN", "0.012")
-)
-FACE_GALLERY_ENROLLMENT_BLUR_MIN = float(os.getenv("FACE_GALLERY_ENROLLMENT_BLUR_MIN", "18.0"))
-FACE_GALLERY_ENROLLMENT_BRIGHTNESS_MIN = float(
-    os.getenv("FACE_GALLERY_ENROLLMENT_BRIGHTNESS_MIN", "30.0")
-)
-FACE_GALLERY_ENROLLMENT_BRIGHTNESS_MAX = float(
-    os.getenv("FACE_GALLERY_ENROLLMENT_BRIGHTNESS_MAX", "232.0")
-)
-FACE_GALLERY_ENROLLMENT_MAX_ABS_YAW = float(
-    os.getenv("FACE_GALLERY_ENROLLMENT_MAX_ABS_YAW", "38.0")
-)
-FACE_GALLERY_ENROLLMENT_MAX_ABS_PITCH = float(
-    os.getenv("FACE_GALLERY_ENROLLMENT_MAX_ABS_PITCH", "32.0")
-)
-FACE_GALLERY_ATTENDANCE_MIN_ANCHOR_COS = float(
-    os.getenv("FACE_GALLERY_ATTENDANCE_MIN_ANCHOR_COS", "0.54")
-)
-FACE_GALLERY_ATTENDANCE_MIN_NO_ANCHOR_COUNT = int(
-    os.getenv("FACE_GALLERY_ATTENDANCE_MIN_NO_ANCHOR_COUNT", "3")
-)
-FACE_GALLERY_ENROLLMENT_MIN_CENTROID_COS = float(
-    os.getenv("FACE_GALLERY_ENROLLMENT_MIN_CENTROID_COS", "0.46")
-)
-FACE_GALLERY_REAL_DEDUPE_MAX_COS = float(os.getenv("FACE_GALLERY_REAL_DEDUPE_MAX_COS", "0.9975"))
-FACE_GALLERY_REAL_MAX_PROTOTYPES = int(os.getenv("FACE_GALLERY_REAL_MAX_PROTOTYPES", "48"))
-FACE_GALLERY_REAL_META_ACCEPTED_DETAIL_LIMIT = int(
-    os.getenv("FACE_GALLERY_REAL_META_ACCEPTED_DETAIL_LIMIT", "48")
-)
-FACE_GALLERY_REAL_META_REJECTED_DETAIL_LIMIT = int(
-    os.getenv("FACE_GALLERY_REAL_META_REJECTED_DETAIL_LIMIT", "24")
-)
 
-FACE_VERIFY_PROBE_DET_SCORE_MIN = float(os.getenv("FACE_VERIFY_PROBE_DET_SCORE_MIN", "0.35"))
-FACE_VERIFY_PROBE_FACE_AREA_RATIO_MIN = float(
-    os.getenv("FACE_VERIFY_PROBE_FACE_AREA_RATIO_MIN", "0.008")
-)
-FACE_VERIFY_PROBE_MAX_ABS_YAW = float(os.getenv("FACE_VERIFY_PROBE_MAX_ABS_YAW", "40.0"))
-FACE_VERIFY_PROBE_MAX_ABS_PITCH = float(os.getenv("FACE_VERIFY_PROBE_MAX_ABS_PITCH", "35.0"))
-FACE_VERIFY_IMPOSTOR_GAP_ENABLE = os.getenv(
-    "FACE_VERIFY_IMPOSTOR_GAP_ENABLE", "1"
-).strip().lower() in ("1", "true", "yes", "on")
-FACE_VERIFY_IMPOSTOR_GAP_MIN = float(os.getenv("FACE_VERIFY_IMPOSTOR_GAP_MIN", "0.05"))
-# Эталонные фото: ограничение количества и отбраковка дубликатов.
-FACE_BOOTSTRAP_MAX_ACTIVE_SAMPLES = int(os.getenv("FACE_BOOTSTRAP_MAX_ACTIVE_SAMPLES", "5"))
-FACE_SAMPLE_DEDUPE_MAX_COS = float(os.getenv("FACE_SAMPLE_DEDUPE_MAX_COS", "0.992"))
-
-# Загружаемые фото нормализуются в JPEG без EXIF.
-STAFF_UPLOAD_JPEG_QUALITY = int(os.getenv("STAFF_UPLOAD_JPEG_QUALITY", "92"))
-STAFF_UPLOAD_MAX_MEGAPIXELS = int(os.getenv("STAFF_UPLOAD_MAX_MEGAPIXELS", "36"))
-STAFF_AVATAR_UPLOAD_MAX_BYTES = int(
-    os.getenv("STAFF_AVATAR_UPLOAD_MAX_BYTES", str(12 * 1024 * 1024))
-)
-
-FACE_PARSING_ENABLE = os.getenv("FACE_PARSING_ENABLE", "1").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-)
 FACE_PARSING_AUTO_DOWNLOAD = os.getenv("FACE_PARSING_AUTO_DOWNLOAD", "0").strip().lower() in (
     "1",
     "true",
@@ -190,59 +40,12 @@ FACE_PARSING_DOWNLOAD_URL = os.getenv(
     "FACE_PARSING_DOWNLOAD_URL",
     "https://github.com/yakhyo/face-parsing/releases/download/weights/resnet18.onnx",
 )
-FACE_PARSING_GLASSES_FRAC_MIN = _float_env("FACE_PARSING_GLASSES_FRAC_MIN", 0.00035)
-FACE_PARSING_USE_FOR_API = os.getenv("FACE_PARSING_USE_FOR_API", "1").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-)
-RATE_PERIOD = 600
-RATE_LIMIT = 40
-NO_ALBUMENTATIONS_UPDATE: int = int(os.getenv("NO_ALBUMENTATIONS_UPDATE", "1"))
-LESSON_ATTENDANCE_AUTO_CLOSE_DEFAULT_MINUTES = _int_env(
-    "LESSON_ATTENDANCE_AUTO_CLOSE_DEFAULT_MINUTES",
-    5,
-)
-LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_START_HOUR = _int_env(
-    "LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_START_HOUR",
-    18,
-)
-LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_MINUTES = _int_env(
-    "LESSON_ATTENDANCE_AUTO_CLOSE_EVENING_MINUTES",
-    5,
-)
-LESSON_ATTENDANCE_AUTO_CLOSE_LATE_START_HOUR = _int_env(
-    "LESSON_ATTENDANCE_AUTO_CLOSE_LATE_START_HOUR",
-    20,
-)
-LESSON_ATTENDANCE_AUTO_CLOSE_LATE_MINUTES = _int_env(
-    "LESSON_ATTENDANCE_AUTO_CLOSE_LATE_MINUTES",
-    5,
-)
-# Time between two clean lesson marks (attendance_day.lesson_bridges): credited fully
-# up to FULL, at DECAY share up to LIMIT, nothing beyond; a move to another building
-# (farther than RADIUS) first loses the estimated travel time. Travel assumes a city bus
-# with waiting and traffic (~15 km/h), capped, so people without a car are not cut.
-LESSON_BRIDGE_FULL_MINUTES = _int_env("LESSON_BRIDGE_FULL_MINUTES", 150)
-LESSON_BRIDGE_LIMIT_MINUTES = _int_env("LESSON_BRIDGE_LIMIT_MINUTES", 360)
-LESSON_BRIDGE_DECAY = _float_env("LESSON_BRIDGE_DECAY", 0.5)
-LESSON_BRIDGE_RADIUS_M = _int_env("LESSON_BRIDGE_RADIUS_M", 300)
-LESSON_TRAVEL_BASE_MINUTES = _int_env("LESSON_TRAVEL_BASE_MINUTES", 15)
-LESSON_TRAVEL_MIN_PER_KM = _float_env("LESSON_TRAVEL_MIN_PER_KM", 4.0)
-LESSON_TRAVEL_MAX_MINUTES = _int_env("LESSON_TRAVEL_MAX_MINUTES", 60)
 
 # Ключи и внешние API
 SECRET_KEY = os.getenv("SECRET_KEY")
 SECRET_API = os.getenv("SECRET_API")
 API_URL = os.getenv("API_URL")
 API_KEY = os.getenv("API_KEY")
-STAFF_SYNC_API_KEY_NAMES = tuple(
-    name.strip() for name in os.getenv("STAFF_SYNC_API_KEY_NAMES", "").split(",") if name.strip()
-)
-# Озвучка Face Lab через Edge TTS
-FACE_LAB_EDGE_TTS_VOICE_RU = os.getenv("FACE_LAB_EDGE_TTS_VOICE_RU", "ru-RU-SvetlanaNeural").strip()
-FACE_LAB_EDGE_TTS_VOICE_KK = os.getenv("FACE_LAB_EDGE_TTS_VOICE_KK", "kk-KZ-AigulNeural").strip()
-FACE_LAB_EDGE_TTS_VOICE_EN = os.getenv("FACE_LAB_EDGE_TTS_VOICE_EN", "en-US-JennyNeural").strip()
 MAIN_IP = os.getenv("MAIN_IP")
 DB_TYPE = os.getenv("DB_TYPE", "sqlite3").lower()
 
@@ -486,9 +289,6 @@ ADMIN_PALETTES = {
     ),
 }
 ADMIN_COLOR_SHADES = ("50", "100", "200", "300", "400", "500", "600", "700", "800", "900", "950")
-ADMIN_PRIMARY_COLOR = os.getenv("ADMIN_PRIMARY_COLOR", "teal").strip().lower()
-if ADMIN_PRIMARY_COLOR not in ADMIN_PALETTES:
-    ADMIN_PRIMARY_COLOR = "teal"
 
 UNFOLD = {
     "SITE_TITLE": "Мониторинг КРМУ",
@@ -734,6 +534,7 @@ AUTH_PASSWORD_VALIDATORS = [
 LANGUAGE_CODE = "ru"
 TIME_ZONE = "Asia/Almaty"
 USE_I18N = True
+LOCALE_PATHS = [BASE_DIR / "locale"]
 USE_TZ = True
 CELERY_TIMEZONE = TIME_ZONE
 CELERY_ENABLE_UTC = True
@@ -787,10 +588,6 @@ REST_FRAMEWORK = {
     "DEFAULT_THROTTLE_RATES": {"staff_login": "10/min", "staff_login_pin": "5/min"},
 }
 
-STAFF_JWT_ACCESS_MINUTES = int(os.getenv("STAFF_JWT_ACCESS_MINUTES", "15"))
-STAFF_JWT_REFRESH_MINUTES = int(os.getenv("STAFF_JWT_REFRESH_MINUTES", "120"))
-STAFF_JWT_SESSION_MAX_HOURS = int(os.getenv("STAFF_JWT_SESSION_MAX_HOURS", "10"))
-STAFF_LOGIN_REPLAY_COSINE = float(os.getenv("STAFF_LOGIN_REPLAY_COSINE", "0.97"))
 
 # JWT
 SIMPLE_JWT = {
@@ -811,10 +608,8 @@ SIMPLE_JWT = {
     "JTI_CLAIM": "jti",
 }
 
-_JWT_ACCESS_MINUTES = _jwt_lifetime_minutes("JWT_ACCESS_LIFETIME_MINUTES", 10, 30)
-_JWT_REFRESH_MINUTES = _jwt_lifetime_minutes("JWT_REFRESH_LIFETIME_MINUTES", 30, 120)
-
-JWT_SESSION_MAX_HOURS = _jwt_lifetime_minutes("JWT_SESSION_MAX_HOURS", 24, 12)
+_JWT_ACCESS_MINUTES = 10 if DEBUG else 30
+_JWT_REFRESH_MINUTES = 30 if DEBUG else 120
 
 SIMPLE_JWT.update(
     {
@@ -862,34 +657,8 @@ CELERY_BROKER_URL = (
 CELERY_ACCEPT_CONTENT = ["json"]
 CELERY_TASK_SERIALIZER = "json"
 
-# Проверка подлинности фото
-PHOTO_PAD_DEVICE = os.getenv("PHOTO_PAD_DEVICE", "auto")
 # Потоки torch на процесс; 0 сохраняет настройки библиотеки.
-PHOTO_PAD_TORCH_THREADS = _int_env("PHOTO_PAD_TORCH_THREADS", 4)
-
-# Пакетная проверка фото по расписанию
-PHOTO_PAD_HOURLY_BATCH_SIZE = max(1, _int_env("PHOTO_PAD_HOURLY_BATCH_SIZE", 100))
-PHOTO_PAD_HOURLY_MAX_RECORDS = max(1, _int_env("PHOTO_PAD_HOURLY_MAX_RECORDS", 200))
-PHOTO_PAD_HOURLY_MINUTE = min(max(0, _int_env("PHOTO_PAD_HOURLY_MINUTE", 20)), 59)
-
-# Проверка фото из WebSocket
-PHOTO_PAD_WS_SCAN_ENABLED = os.getenv("PHOTO_PAD_WS_SCAN_ENABLED", "true").lower() in {
-    "1",
-    "true",
-    "yes",
-    "y",
-    "on",
-}
-PHOTO_PAD_WS_SCAN_FLUSH_DELAY = max(
-    0.1,
-    _float_env("PHOTO_PAD_WS_SCAN_FLUSH_DELAY", 0.8),
-)
-PHOTO_PAD_WS_SCAN_MAX_WAIT = max(
-    PHOTO_PAD_WS_SCAN_FLUSH_DELAY,
-    _float_env("PHOTO_PAD_WS_SCAN_MAX_WAIT", 2.5),
-)
-PHOTO_PAD_WS_SCAN_MAX_ITEMS = max(1, _int_env("PHOTO_PAD_WS_SCAN_MAX_ITEMS", 60))
-PHOTO_PAD_WS_SCAN_LOCK_TTL = max(10, _int_env("PHOTO_PAD_WS_SCAN_LOCK_TTL", 180))
+PHOTO_PAD_TORCH_THREADS = 4
 
 CELERY_TASK_QUEUES = (Queue("control_app_queue", routing_key="control_app_queue"),)
 
@@ -900,20 +669,13 @@ CELERY_TASK_ROUTES = {
     },
 }
 
-BACKUP_DB_WEEKLY_DAY_OF_WEEK = os.getenv("BACKUP_DB_WEEKLY_DAY_OF_WEEK", "0").strip() or "0"
-BACKUP_DB_WEEKLY_HOUR = min(max(0, _int_env("BACKUP_DB_WEEKLY_HOUR", 23)), 23)
-BACKUP_DB_WEEKLY_MINUTE = min(max(0, _int_env("BACKUP_DB_WEEKLY_MINUTE", 30)), 59)
-BACKUP_DB_WEEKLY_KEEP_DAYS = max(1, _int_env("BACKUP_DB_WEEKLY_KEEP_DAYS", 30))
-BACKUP_DB_WEEKLY_OUTPUT_DIR = os.getenv("BACKUP_DB_WEEKLY_OUTPUT_DIR", "DB").strip() or "DB"
-BACKUP_DB_WEEKLY_COMPRESS = os.getenv("BACKUP_DB_WEEKLY_COMPRESS", "1").strip().lower() in (
-    "1",
-    "true",
-    "yes",
-    "on",
-)
-BACKUP_DB_WEEKLY_FORMAT = os.getenv("BACKUP_DB_WEEKLY_FORMAT", "auto").strip().lower()
-if BACKUP_DB_WEEKLY_FORMAT not in {"auto", "json", "sql", "both"}:
-    BACKUP_DB_WEEKLY_FORMAT = "auto"
+BACKUP_DB_WEEKLY_DAY_OF_WEEK = "0"
+BACKUP_DB_WEEKLY_HOUR = 23
+BACKUP_DB_WEEKLY_MINUTE = 30
+BACKUP_DB_WEEKLY_KEEP_DAYS = 30
+BACKUP_DB_WEEKLY_OUTPUT_DIR = "DB"
+BACKUP_DB_WEEKLY_COMPRESS = True
+BACKUP_DB_WEEKLY_FORMAT = "auto"
 
 
 def build_celery_beat_schedule(debug: bool) -> dict[str, dict[str, object]]:
@@ -978,22 +740,12 @@ def build_celery_beat_schedule(debug: bool) -> dict[str, dict[str, object]]:
         },
         "scan-lesson-attendance-photos-hourly": {
             "task": "monitoring_app.tasks.scan_lesson_attendance_photos_hourly",
-            "schedule": crontab(minute=str(PHOTO_PAD_HOURLY_MINUTE)),
-            "kwargs": {
-                "batch_size": PHOTO_PAD_HOURLY_BATCH_SIZE,
-                "max_records": PHOTO_PAD_HOURLY_MAX_RECORDS,
-                "device": PHOTO_PAD_DEVICE,
-                "only_today": True,
-            },
+            "schedule": crontab(minute="20"),
+            "kwargs": {"only_today": True},
         },
         "scan-lesson-attendance-photos-backlog-hourly": {
             "task": "monitoring_app.tasks.scan_lesson_attendance_photos_backlog",
-            "schedule": crontab(minute=str((PHOTO_PAD_HOURLY_MINUTE + 30) % 60)),
-            "kwargs": {
-                "batch_size": min(PHOTO_PAD_HOURLY_BATCH_SIZE, 50),
-                "max_records": max(50, min(PHOTO_PAD_HOURLY_MAX_RECORDS // 4, 100)),
-                "device": PHOTO_PAD_DEVICE,
-            },
+            "schedule": crontab(minute="50"),
         },
         "retrain-photo-pad-weekly": {
             "task": "monitoring_app.tasks.retrain_photo_pad",

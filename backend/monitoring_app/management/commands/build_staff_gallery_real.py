@@ -7,10 +7,10 @@ from collections.abc import Mapping
 from typing import Any, cast
 
 import numpy as np
-from django.conf import settings
 from django.core.management.base import BaseCommand
 
 from monitoring_app import models
+from monitoring_app.conf import conf
 from monitoring_app.ml import (
     _collect_readable_lesson_attendance_paths_for_staff,
     _collect_trusted_staff_face_sample_paths_for_staff,
@@ -25,12 +25,8 @@ logger = logging.getLogger(__name__)
 
 def _compact_gallery_report_for_disk(report: Mapping[str, object]) -> dict[str, object]:
     """Keep meta JSON bounded; full PAD trace is not needed on disk."""
-    accepted_limit = max(
-        0, int(getattr(settings, "FACE_GALLERY_REAL_META_ACCEPTED_DETAIL_LIMIT", 48))
-    )
-    rejected_limit = max(
-        0, int(getattr(settings, "FACE_GALLERY_REAL_META_REJECTED_DETAIL_LIMIT", 24))
-    )
+    accepted_limit = max(0, int(conf.FACE_GALLERY_REAL_META_ACCEPTED_DETAIL_LIMIT))
+    rejected_limit = max(0, int(conf.FACE_GALLERY_REAL_META_REJECTED_DETAIL_LIMIT))
     accepted = report.get("accepted")
     rejected = report.get("rejected")
     accepted_rows = accepted if isinstance(accepted, list) else []
