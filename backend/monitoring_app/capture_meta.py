@@ -18,6 +18,7 @@ FROZEN_GPS_MIN_SAMPLES = 3
 FROZEN_GPS_MAX_ACCURACY_METERS = 20
 DEVTOOLS_GAP_PIXELS = 160
 SHARED_DEVICE_LOOKBACK_DAYS = 60
+SHARED_DEVICE_IDS_IGNORED = ("", "default", "communications")
 STRING_LIMIT = 512
 STATIC_FRAMES_MIN_SAMPLES = 4
 EXIF_LIMIT_BYTES = 65536
@@ -539,7 +540,7 @@ def related_signals(
             signals.append("photo_shared")
         if same_photo.filter(attendance__staff_id=staff_id).exists():
             signals.append("photo_reused")
-    if device_id and device_id not in ("default", "communications"):
+    if device_id not in SHARED_DEVICE_IDS_IGNORED:
         since = timezone.now() - timedelta(days=SHARED_DEVICE_LOOKBACK_DAYS)
         if (
             others.filter(device_id=device_id, created_at__gte=since)

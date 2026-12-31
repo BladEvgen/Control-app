@@ -374,6 +374,7 @@ class PhotoConsumer(AsyncJsonWebsocketConsumer):
                 models.LessonAttendance.objects.filter(
                     date_at=date, staff__archived_at__isnull=True
                 )
+                .exclude(source=models.LessonAttendance.SOURCE_COMMANDER)
                 .select_related("staff__department")
                 .only(
                     "id",
@@ -776,6 +777,7 @@ class PhotoConsumer(AsyncJsonWebsocketConsumer):
             models.LessonAttendance.objects.filter(
                 id__in=attendance_ids, staff__archived_at__isnull=True
             )
+            .exclude(source=models.LessonAttendance.SOURCE_COMMANDER)
             .select_related("staff__department")
             .only(
                 "id",

@@ -755,6 +755,8 @@ class APIKeyAdmin(UnfoldModelAdmin):
         "created_by",
         "created_at",
         "short_key",
+        "domain",
+        "known_ips",
         "is_active",
         "staff_sync_allowed",
     )
@@ -769,7 +771,14 @@ class APIKeyAdmin(UnfoldModelAdmin):
         (
             "Основная информация",
             {
-                "fields": ("key_name", "key", "is_active", "staff_sync_allowed"),
+                "fields": (
+                    "key_name",
+                    "domain",
+                    "known_ips",
+                    "key",
+                    "is_active",
+                    "staff_sync_allowed",
+                ),
                 "classes": ("wide",),
             },
         ),

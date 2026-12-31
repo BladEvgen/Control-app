@@ -175,6 +175,20 @@ def _get_attendance_write_api_key(
     return key_obj, None
 
 
+def _attendance_source(request) -> str:
+    """Кто прислал отметку: по ключу и IP от nginx, а не по телу запроса."""
+    ip = request.META.get("HTTP_X_REAL_IP") or request.META.get("REMOTE_ADDR") or "не определён"
+    key_obj, _error = _get_attendance_write_api_key(request)
+    if key_obj is None:
+        source = f"IP {ip}, {request.user.get_username() or 'без ключа'}"
+    else:
+        source = key_obj.domain or f"ключ {key_obj.key_name}"
+        if ip not in key_obj.known_ips.replace(",", " ").split():
+            source = f"IP {ip}, {source}"
+            logger.warning("Lesson attendance from unknown address: %s", source)
+    return source[: models.LessonAttendance.SOURCE_MAX_LENGTH]
+
+
 def _verify_attendance_write_signature(
     request,
 ) -> tuple[Optional[models.APIKey], Optional[Response]]:
@@ -6013,6 +6027,12 @@ SIGNED_LESSON_ATTENDANCE_BODY_SCHEMA = openapi.Schema(
         "tutor",
     ],
     properties={
+        "author": openapi.Schema(
+            type=openapi.TYPE_STRING, description="Кто внёс отметку. Опционально."
+        ),
+        "comment": openapi.Schema(
+            type=openapi.TYPE_STRING, description="Основание отметки. Опционально."
+        ),
         "staff_pin": openapi.Schema(type=openapi.TYPE_STRING, example="S123S"),
         "location_id": openapi.Schema(
             type=openapi.TYPE_INTEGER,
@@ -6102,7 +6122,9 @@ SIGNED_STAFF_ATTENDANCE_RESPONSE_SCHEMA = openapi.Schema(
     method="post",
     operation_summary="Создать LessonAttendance по локации (закрытый API)",
     operation_description=(
-        "Создаёт одну запись LessonAttendance без фото. "
+        "Создаёт одну запись LessonAttendance без фото, сразу подтверждённую. "
+        "Доступно только ключу с доменом commander.medkrmu.kz с известного IP, иначе 403. "
+        "В ленту фото запись не попадает. "
         "Клиент передаёт staff, tutor, время и ID ClassLocation; сервер сам выбирает "
         "координату внутри радиуса локации.\n\n"
         f"{ATTENDANCE_WRITE_HMAC_DESCRIPTION}"
@@ -6127,6 +6149,14 @@ def create_signed_lesson_attendance(request):
         return auth_error
 
     data = request.data
+    source = _attendance_source(request)
+    if source != models.LessonAttendance.SOURCE_COMMANDER:
+        return _attendance_write_error(
+            f"Marks without a photo are not allowed from: {source}",
+            status.HTTP_403_FORBIDDEN,
+        )
+    author = str(data.get("author") or "").strip() or "автор не указан"
+    comment = str(data.get("comment") or "").strip()
     staff_pin = str(data.get("staff_pin") or "").strip()
     location_id = data.get("location_id")
     tutor = str(data.get("tutor") or "").strip()
@@ -6179,6 +6209,10 @@ def create_signed_lesson_attendance(request):
         latitude=latitude,
         longitude=longitude,
         date_at=timezone.localtime(first_in).date(),
+        source=source,
+        photo_manual_verdict=models.LessonAttendance.PHOTO_MANUAL_VERDICT_CLEAN,
+        photo_manual_comment=f"Commander, {author}" + (f": {comment}" if comment else ""),
+        photo_manual_at=timezone.now(),
     )
     return Response(
         {
@@ -6341,7 +6375,7 @@ def upsert_signed_staff_attendance(request):
         "1. Нажмите Try it out.\n"
         "2. В поле attendance_data уже подставлен рабочий шаблон. "
         "Скопируйте его и замените staff_pin, tutor, first_in и координаты под ваш кейс.\n"
-        "3. Если нужна фотофиксация, в поле image выберите файл через Choose File.\n"
+        "3. В поле image выберите файл через Choose File (обязательно).\n"
         "4. Нажмите Execute.\n\n"
         "Обязательные поля записи: staff_pin, tutor_id, tutor, first_in, latitude, longitude.\n"
         "subject_name - опционально.\n\n"
@@ -6374,8 +6408,8 @@ def upsert_signed_staff_attendance(request):
             name="image",
             in_=openapi.IN_FORM,
             type=openapi.TYPE_FILE,
-            required=False,
-            description="Файл фотографии (JPG/PNG), опционально. Загружайте через Choose File.",
+            required=True,
+            description="Файл фотографии (JPG/PNG), обязательно. Загружайте через Choose File.",
         ),
     ],
     request_body=no_body,
@@ -6394,7 +6428,7 @@ def create_lesson_attendance(request):
 
     **1. multipart/form-data** (форма с файлом, в т.ч. в Swagger «Try it out»):
     - Поле **attendance_data**: строка, содержащая JSON-массив объектов. Каждый объект — одна запись посещаемости.
-    - Поле **image**: файл изображения (JPG/PNG), опционально.
+    - Поле **image**: файл изображения (JPG/PNG), обязательно.
 
     Обязательные поля в каждом объекте массива attendance_data:
     - staff_pin (str): PIN сотрудника из справочника Staff.
@@ -6427,9 +6461,9 @@ def create_lesson_attendance(request):
     - Тело:
       {
         "attendance_data": [ {...}, ... ],
-        "image": "<base64-строка>" (опционально)
+        "image": "<base64-строка>"
       }.
-    - Структура объектов в attendance_data — та же, image — фото в Base64 без префикса data:... (опционально).
+    - Структура объектов в attendance_data — та же, image — фото в Base64 без префикса data:... (обязательно).
 
     Ответ
     -----
@@ -6577,16 +6611,32 @@ def create_lesson_attendance(request):
                     status=status.HTTP_400_BAD_REQUEST,
                 )
 
+        if not image_content:
+            lesson_attendance_logger.warning(
+                "%s BAD_REQUEST image_missing ip=%s records_count=%s",
+                log_prefix,
+                ip_address,
+                len(attendance_data),
+            )
+            return Response(
+                {"error": "Photo is required", "missing": ["image"]},
+                status=status.HTTP_400_BAD_REQUEST,
+            )
+
+        source = _attendance_source(request)
+        for record in attendance_data:
+            record["source"] = source
+
         task = tasks.process_lesson_attendance_batch.apply_async(
             args=[attendance_data, image_name, image_content]
         )
         lesson_attendance_logger.info(
-            "%s ACCEPTED task_id=%s ip=%s records_count=%s image_size_bytes=%s",
+            "%s ACCEPTED task_id=%s source=%s records_count=%s image_size_bytes=%s",
             log_prefix,
             task.id,
-            ip_address,
+            source,
             len(attendance_data),
-            len(image_content) if image_content else 0,
+            len(image_content),
         )
 
         return Response(
@@ -6609,8 +6659,8 @@ def create_lesson_attendance(request):
 
 _lesson_attendance_json_schema = openapi.Schema(
     type=openapi.TYPE_OBJECT,
-    required=["attendance_data"],
-    description="Тело запроса: массив записей посещаемости; фото в Base64 опционально.",
+    required=["attendance_data", "image"],
+    description="Тело запроса: массив записей посещаемости и фото в Base64.",
     example=LESSON_ATTENDANCE_JSON_BODY_EXAMPLE,
     properties={
         "attendance_data": openapi.Schema(
@@ -6644,7 +6694,7 @@ _lesson_attendance_json_schema = openapi.Schema(
         ),
         "image": openapi.Schema(
             type=openapi.TYPE_STRING,
-            description="Фото в Base64 (без префикса data:image/...;base64,). Опционально.",
+            description="Фото в Base64 (без префикса data:image/...;base64,). Обязательно.",
         ),
     },
 )
@@ -6657,7 +6707,7 @@ _lesson_attendance_json_schema = openapi.Schema(
         "Формат запроса: application/json.\n"
         "Тело запроса:\n"
         f"{LESSON_ATTENDANCE_JSON_BODY_EXAMPLE_TEXT}\n"
-        "image - опционально.\n\n"
+        "image - обязательно.\n\n"
         "Обязательные поля записи: staff_pin, tutor_id, tutor, first_in, latitude, longitude.\n"
         "subject_name - опционально.\n\n"
         "Ответ: 202 + task_id.\n"

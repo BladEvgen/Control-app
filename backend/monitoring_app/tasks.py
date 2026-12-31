@@ -13,7 +13,12 @@ from django.utils import timezone
 from django.utils.dateparse import parse_datetime
 
 from monitoring_app import models, utils
-from monitoring_app.capture_meta import capture_meta_fields, order_signals, related_signals
+from monitoring_app.capture_meta import (
+    SHARED_DEVICE_IDS_IGNORED,
+    capture_meta_fields,
+    order_signals,
+    related_signals,
+)
 from monitoring_app.conf import conf
 from monitoring_app.photo_ws_broadcast import (
     broadcast_lesson_attendance_photo_meta_updates,
@@ -25,6 +30,8 @@ DEPARTMENT_CONFIRMATION_EPOCH_CACHE_KEY = "department_confirmation_epoch_hour"
 DEPARTMENT_CONFIRMATION_EPOCH_TTL = 5 * 60 * 60
 PAD_SCAN_EXCEPTION_TAG = "scan_exception"
 PAD_SCAN_LOCK_KEY_PREFIX = "photo_pad_scan_lock"
+CAPTURE_VERDICT_VERSION = "capture_meta_v1"
+SHARED_DEVICE_MIN_STUDENTS = 3
 
 
 def _get_lesson_attendance_pad_lock_ttl() -> int:
@@ -61,6 +68,47 @@ def build_pad_scan_exception_update_kwargs(
         "photo_spoof_checked_at": timezone.now(),
         "photo_spoof_model_version": pad_model_version,
     }
+
+
+def capture_verdict_kwargs(status: str, tag: str) -> dict[str, Any]:
+    return {
+        "photo_trust_confirmed": None,
+        "photo_spoof_status": status,
+        "photo_spoof_score": None,
+        "photo_spoof_tags": [f"capture:{tag}"],
+        "photo_spoof_checked_at": timezone.now(),
+        "photo_spoof_model_version": CAPTURE_VERDICT_VERSION,
+    }
+
+
+def flag_shared_device_marks(records_by_date: dict[datetime.date, list[int]]) -> None:
+    """Телефон отметил за день от трёх человек и есть подмена: «чистые» фото идут на проверку.
+
+    Дополняет ``records_by_date`` изменёнными записями, чтобы их обновила лента фото.
+    """
+    la = models.LessonAttendance
+    for day, ids in records_by_date.items():
+        devices = set(
+            models.LessonAttendanceCaptureMeta.objects.filter(attendance_id__in=ids)
+            .exclude(device_id__in=SHARED_DEVICE_IDS_IGNORED)
+            .values_list("device_id", flat=True)
+        )
+        for device_id in devices:
+            marks = la.objects.filter(date_at=day, capture_meta__device_id=device_id)
+            if marks.values("staff_id").distinct().count() < SHARED_DEVICE_MIN_STUDENTS:
+                continue
+            if not marks.filter(la.PHOTO_SUSPICIOUS_FOR_REPORTS_Q).exists():
+                continue
+            clean_ids = list(
+                marks.filter(
+                    photo_manual_verdict=la.PHOTO_MANUAL_VERDICT_NONE,
+                    photo_spoof_status=la.PHOTO_SPOOF_STATUS_CLEAN,
+                ).values_list("id", flat=True)
+            )
+            la.objects.filter(
+                id__in=clean_ids, photo_manual_verdict=la.PHOTO_MANUAL_VERDICT_NONE
+            ).update(**capture_verdict_kwargs(la.PHOTO_SPOOF_STATUS_REVIEW, "shared_device"))
+            ids.extend(pk for pk in clean_ids if pk not in ids)
 
 
 def _lesson_attendance_pad_candidate_queryset(
@@ -241,6 +289,7 @@ def _run_lesson_attendance_pad_scan(
             )
 
     avg_ms = (elapsed_sum_ms / checked_count) if checked_count else 0.0
+    flag_shared_device_marks(updated_records_by_date)
     broadcast_lesson_attendance_photo_meta_updates(
         updated_records_by_date,
         log_prefix=log_prefix,
@@ -379,7 +428,6 @@ def refetch_attendance_days(start: Optional[str] = None, end: Optional[str] = No
     """
     from django.core.management import call_command
 
-    # call_command не прогоняет значения через type= аргумента: нужны готовые даты.
     yesterday = timezone.localdate() - datetime.timedelta(days=1)
     first = datetime.date.fromisoformat(start) if start else yesterday
     last = datetime.date.fromisoformat(end) if end else first
@@ -736,6 +784,24 @@ def process_lesson_attendance_batch(attendance_data, _image_name, image_content)
                     )
                     continue
 
+            meta_fields = None
+            try:
+                meta_fields = capture_meta_fields(
+                    record.get("capture_meta"),
+                    latitude=_coordinate(latitude),
+                    longitude=_coordinate(longitude),
+                    image_content=image_content,
+                )
+            except Exception as e:
+                logger.warning(
+                    "%s capture_meta_parse_failed staff_pin=%s error=%s", log_prefix, staff_pin, e
+                )
+            verdict = {}
+            if meta_fields is not None and "virtual_camera" in meta_fields["signals"]:
+                verdict = capture_verdict_kwargs(
+                    models.LessonAttendance.PHOTO_SPOOF_STATUS_SUSPICIOUS, "virtual_camera"
+                )
+
             lesson_attendance = models.LessonAttendance.objects.create(
                 staff=staff,
                 subject_name=subject_name,
@@ -746,15 +812,11 @@ def process_lesson_attendance_batch(attendance_data, _image_name, image_content)
                 longitude=longitude,
                 date_at=timezone.localdate(first_in),
                 staff_image_path=file_path,
+                source=record.get("source") or "",
+                **verdict,
             )
             success_records.append({"id": lesson_attendance.id})
             try:
-                meta_fields = capture_meta_fields(
-                    record.get("capture_meta"),
-                    latitude=_coordinate(latitude),
-                    longitude=_coordinate(longitude),
-                    image_content=image_content,
-                )
                 if meta_fields is not None:
                     if records_count == 1:
                         meta_fields["signals"] = order_signals(
@@ -1172,6 +1234,7 @@ def rescan_lesson_attendance_photo_ids(
             finally:
                 release_lesson_attendance_pad_lock(record.id)
 
+    flag_shared_device_marks(updated_records_by_date)
     broadcast_lesson_attendance_photo_meta_updates(
         updated_records_by_date,
         log_prefix=log_prefix,

@@ -60,7 +60,9 @@ def sanitize_group_name(name):
 
 
 def _send_photo_event(instance, *, op, state_code):
-    """Шлёт событие по LessonAttendance в группу по дате записи."""
+    """Шлёт событие по LessonAttendance в группу по дате записи (кроме отметок Commander)."""
+    if instance.source == LessonAttendance.SOURCE_COMMANDER:
+        return
     channel_layer = get_channel_layer()
     if channel_layer is None:
         logger.warning(

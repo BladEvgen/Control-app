@@ -30,7 +30,7 @@ _MINIMAL_JPEG = (
 class Command(BaseCommand):
     help = (
         "Runs live DB smoke flow via API views: "
-        "POST /api/lesson_attendance/ (multipart, no image) -> "
+        "POST /api/lesson_attendance/ (multipart image) -> "
         "GET task_status -> PUT /api/lesson_attendance/<id>/ (multipart image)."
     )
 
@@ -127,7 +127,10 @@ class Command(BaseCommand):
 
         create_resp = client.post(
             reverse("create_lesson_attendance"),
-            {"attendance_data": json.dumps(attendance_payload, ensure_ascii=False)},
+            {
+                "attendance_data": json.dumps(attendance_payload, ensure_ascii=False),
+                "image": SimpleUploadedFile("t861t.jpg", photo_bytes, content_type="image/jpeg"),
+            },
             format="multipart",
         )
         if create_resp.status_code != status.HTTP_202_ACCEPTED:
@@ -167,7 +170,7 @@ class Command(BaseCommand):
             self.stdout.write(
                 self.style.WARNING(
                     f"SKIPPED PUT: lesson_id={lesson_id} task_id={task_id}. "
-                    "Запись создана без фото."
+                    "Запись создана с фото из POST."
                 )
             )
             return

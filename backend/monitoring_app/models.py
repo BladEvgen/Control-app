@@ -123,6 +123,21 @@ class APIKey(models.Model):
         verbose_name="Синхронизация сотрудников",
         help_text="Ключ может добавлять, переводить и увольнять сотрудников через API.",
     )
+    domain = models.CharField(
+        max_length=63,
+        blank=True,
+        default="",
+        verbose_name="Домен системы",
+        help_text="Чей это ключ, например dot.medkrmu.kz. Пишется в «Источник» отметок.",
+    )
+    known_ips = models.CharField(
+        max_length=255,
+        blank=True,
+        default="127.0.0.1",
+        verbose_name="Известные IP",
+        help_text="Через запятую. 127.0.0.1 — система на этом же сервере. "
+        "Отметка с другого IP получит источник «IP …».",
+    )
 
     def __str__(self):
         status = "Активен" if self.is_active else "Деактивирован"
@@ -1417,6 +1432,8 @@ class LessonAttendance(models.Model, GeoItem):
         (PHOTO_MANUAL_VERDICT_CLEAN, "Нормальное"),
         (PHOTO_MANUAL_VERDICT_SUSPICIOUS, "Подозрительное (ручное)"),
     ]
+    SOURCE_COMMANDER = "commander.medkrmu.kz"
+    SOURCE_MAX_LENGTH = 63
     REPORT_FILTER_CACHE_VERSION = "lesson_day_ban_v1"
 
     PHOTO_SUSPICIOUS_FOR_REPORTS_Q = Q(photo_manual_verdict=PHOTO_MANUAL_VERDICT_SUSPICIOUS) | (
@@ -1474,6 +1491,15 @@ class LessonAttendance(models.Model, GeoItem):
         verbose_name="Путь к фотографии сотрудника",
         null=True,
         blank=True,
+    )
+    source = models.CharField(
+        max_length=SOURCE_MAX_LENGTH,
+        default="",
+        blank=True,
+        db_index=True,
+        verbose_name="Источник",
+        help_text="Домен системы по её API-ключу. «IP …» — запрос с незнакомого адреса. "
+        "Пусто — источник не записан.",
     )
     photo_spoof_status = models.CharField(
         max_length=16,

@@ -27,10 +27,9 @@ from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
 from rest_framework_simplejwt.tokens import AccessToken
 
-from monitoring_app import ml
+from monitoring_app import ml, utils
 from monitoring_app import signals as lesson_signals
 from monitoring_app import tasks as monitoring_tasks
-from monitoring_app import utils
 from monitoring_app.admin import (
     ClassLocationAdmin,
     PublicHolidayAdmin,
@@ -627,6 +626,47 @@ class LessonAttendanceBatchTaskTest(TestCase):
             "longitude": 71.898852,
             "capture_meta": capture_meta,
         }
+
+    def test_virtual_camera_is_suspicious_and_survives_nightly_rescore(self):
+        staff = Staff.objects.create(pin="S91263S", name="Test", surname="Staff")
+        meta = {"client": {"camera_label": "OBS Virtual Camera", "camera_device_id": "obs"}}
+        monitoring_tasks.process_lesson_attendance_batch([self._record(staff, meta)], None, None)
+
+        record = LessonAttendance.objects.get()
+        self.assertEqual(record.photo_spoof_status, LessonAttendance.PHOTO_SPOOF_STATUS_SUSPICIOUS)
+        self.assertEqual(record.photo_spoof_tags, ["capture:virtual_camera"])
+
+        from monitoring_app.management.commands import train_photo_pad
+
+        with patch.object(train_photo_pad, "load_head", return_value={}):
+            self.assertEqual(train_photo_pad.rescore_cached({record.id: None}), 0)
+
+    def test_clean_marks_from_spoofing_phone_go_to_review(self):
+        def mark(number, device, spoof_status):
+            staff = Staff.objects.create(pin=f"S9127{number}S", name="Test", surname="Staff")
+            monitoring_tasks.process_lesson_attendance_batch(
+                [self._record(staff, {"client": {"camera_device_id": device}})], None, None
+            )
+            record = LessonAttendance.objects.get(staff=staff)
+            LessonAttendance.objects.filter(pk=record.pk).update(photo_spoof_status=spoof_status)
+            return record
+
+        clean = LessonAttendance.PHOTO_SPOOF_STATUS_CLEAN
+        suspicious = LessonAttendance.PHOTO_SPOOF_STATUS_SUSPICIOUS
+        owner, _, spoof = mark(1, "a", clean), mark(2, "a", clean), mark(3, "a", suspicious)
+        borrowed = [mark(n, "b", clean) for n in (4, 5, 6)]
+        pair = [mark(7, "c", clean), mark(8, "c", suspicious)]
+        updated = {owner.date_at: [spoof.id, borrowed[0].id, pair[1].id]}
+        monitoring_tasks.flag_shared_device_marks(updated)
+
+        def state(record):
+            return LessonAttendance.objects.get(pk=record.pk).photo_spoof_status
+
+        self.assertEqual(state(owner), LessonAttendance.PHOTO_SPOOF_STATUS_REVIEW)
+        self.assertEqual(state(spoof), suspicious)
+        self.assertEqual([state(r) for r in borrowed], [clean] * 3)
+        self.assertEqual(state(pair[0]), clean)
+        self.assertIn(owner.id, updated[owner.date_at])
 
     def test_saves_capture_meta_with_signals(self):
         staff = Staff.objects.create(pin="S91262S", name="Test", surname="Staff")
@@ -3089,11 +3129,12 @@ class LessonAttendanceCreateThenPutPhotoTest(APITestCase):
                 }
             ]
         }
-        response = self.client.post(
-            reverse("create_lesson_attendance_json"),
-            payload,
-            format="json",
-        )
+        url = reverse("create_lesson_attendance_json")
+        without_photo = self.client.post(url, payload, format="json")
+        self.assertEqual(without_photo.status_code, status.HTTP_400_BAD_REQUEST)
+        self.assertEqual(without_photo.data["missing"], ["image"])
+        payload["image"] = base64.b64encode(self._photo_bytes).decode("ascii")
+        response = self.client.post(url, payload, format="json")
         self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED, response.data)
         task_id = response.data["task_id"]
         task_status_url = reverse("check_lesson_task_status", kwargs={"task_id": task_id})
@@ -4344,6 +4385,7 @@ class SignedAttendanceWriteApiTest(APITestCase):
         self.api_key = APIKey.objects.create(
             key_name="attendance-write",
             created_by=self.user,
+            domain="commander.medkrmu.kz",
         )
         self.staff = Staff.objects.create(
             pin="S123S",
@@ -4424,7 +4466,76 @@ class SignedAttendanceWriteApiTest(APITestCase):
             "tutor_id": 123,
             "tutor": "Иванов И.И.",
             "subject_name": "Математика",
+            "author": "Деканат А.",
+            "comment": "Преподаватель подтвердил",
         }
+
+    def test_photoless_lesson_is_rejected_from_other_system_or_unknown_ip(self):
+        payload = {**self._lesson_payload(), "source": "commander.medkrmu.kz"}
+        APIKey.objects.filter(pk=self.api_key.pk).update(known_ips="10.0.0.5")
+        response = self._post_signed("attendance-write-lesson", payload, nonce="unknown-ip")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertIn("IP 127.0.0.1", response.data["error"])
+
+        APIKey.objects.filter(pk=self.api_key.pk).update(
+            known_ips="127.0.0.1", domain="third.medkrmu.kz"
+        )
+        response = self._post_signed("attendance-write-lesson", payload, nonce="other-system")
+        self.assertEqual(response.status_code, status.HTTP_403_FORBIDDEN)
+        self.assertFalse(LessonAttendance.objects.exists())
+
+    @patch("monitoring_app.views.tasks.process_lesson_attendance_batch.apply_async")
+    def test_photo_lesson_source_comes_from_key_and_real_ip(self, apply_async):
+        apply_async.return_value.id = "task"
+        key = APIKey.objects.create(
+            key_name="third", created_by=self.user, domain="third.medkrmu.kz", known_ips="10.0.0.5"
+        )
+        unnamed = APIKey.objects.create(key_name="new", created_by=self.user)
+        record = {
+            "staff_pin": self.staff.pin,
+            "tutor_id": 1,
+            "tutor": "Иванов И.И.",
+            "first_in": "2026-05-29T09:00:00+05:00",
+            "latitude": 43.2,
+            "longitude": 71.8,
+            "source": "dot.medkrmu.kz",
+        }
+        cases = [
+            (key, "10.0.0.5", "third.medkrmu.kz"),
+            (key, "203.0.113.7", "IP 203.0.113.7, third.medkrmu.kz"),
+            (unnamed, "127.0.0.1", "ключ new"),
+        ]
+        for api_key, ip, expected in cases:
+            with self.subTest(expected=expected):
+                response = self.client.post(
+                    reverse("create_lesson_attendance_json"),
+                    {"attendance_data": [record], "image": "aGk="},
+                    content_type="application/json",
+                    headers={
+                        "X-API-KEY": api_key.key,
+                        "X-Real-IP": ip,
+                        "X-Forwarded-For": "127.0.0.1",
+                    },
+                )
+                self.assertEqual(response.status_code, status.HTTP_202_ACCEPTED)
+                sent = apply_async.call_args.kwargs["args"][0]
+                self.assertEqual(sent[0]["source"], expected)
+
+    @patch("monitoring_app.signals.get_channel_layer")
+    def test_commander_lesson_is_confirmed_and_hidden_from_photo_feed(self, channel_layer):
+        response = self._post_signed(
+            "attendance-write-lesson", self._lesson_payload(), nonce="lesson-commander"
+        )
+        record = LessonAttendance.objects.get(id=response.data["id"])
+        self.assertEqual(record.source, LessonAttendance.SOURCE_COMMANDER)
+        self.assertEqual(record.photo_manual_verdict, LessonAttendance.PHOTO_MANUAL_VERDICT_CLEAN)
+        self.assertEqual(
+            record.photo_manual_comment, "Commander, Деканат А.: Преподаватель подтвердил"
+        )
+        channel_layer.assert_not_called()
+        consumer = PhotoConsumer()
+        self.assertEqual(async_to_sync(consumer.get_photos_for_date)(record.date_at), [])
+        self.assertEqual(async_to_sync(consumer.get_photo_data_bulk)([record.id]), [])
 
     def _staff_payload(self, *, first_in: str = "2026-05-29T09:00:00+05:00"):
         return {

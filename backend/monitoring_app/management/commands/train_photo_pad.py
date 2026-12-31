@@ -25,6 +25,7 @@ import cv2
 import numpy as np
 from django.conf import settings
 from django.core.management.base import BaseCommand
+from django.db.models import Q
 
 from monitoring_app import models
 from monitoring_app.photo_pad import (
@@ -35,6 +36,7 @@ from monitoring_app.photo_pad import (
     load_head,
     verdict_from_probability,
 )
+from monitoring_app.tasks import CAPTURE_VERDICT_VERSION
 
 WEAK_NEGATIVE_WEIGHT = 0.2
 C_REG = 0.03
@@ -214,11 +216,16 @@ def rescore_cached(cache: dict[int, np.ndarray]) -> int:
     """Re-apply the fresh head to every cached photo without an operator verdict.
 
     Runs on cached embeddings, so it is seconds instead of hours and also covers
-    rows whose photo file is already gone. Operator verdicts are never touched.
+    rows whose photo file is already gone. Operator and capture-meta verdicts are never touched.
     """
     la = models.LessonAttendance
     head = load_head()
-    judged = set(la.objects.exclude(photo_manual_verdict=MANUAL_NONE).values_list("id", flat=True))
+    judged = set(
+        la.objects.filter(
+            ~Q(photo_manual_verdict=MANUAL_NONE)
+            | Q(photo_spoof_model_version=CAPTURE_VERDICT_VERSION)
+        ).values_list("id", flat=True)
+    )
     rows = [la(id=pk) for pk in sorted(cache) if pk not in judged]
     if not rows:
         return 0
