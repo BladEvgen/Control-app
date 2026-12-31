@@ -303,10 +303,7 @@ def invalidate_department_cache(sender, instance, **kwargs):
     invalidate_staff_detail_for_department(dept_id)
     invalidate_cache("parent_department_ids")
     invalidate_cache("root_departments_batch")
-    invalidate_cache("department_hierarchy_lookups")
-    invalidate_cache("hierarchical_dept_filter_lookups")
-    invalidate_cache_pattern("department_descendants_*")
-    invalidate_cache_pattern("dept_descendants_*")
+    invalidate_cache("department_filter_choices")
     logger.info(
         "Invalidated department cache for sender=%s id=%s",
         sender_name,

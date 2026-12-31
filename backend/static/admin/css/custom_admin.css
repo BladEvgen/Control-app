@@ -783,3 +783,10 @@ button.report-mode__segment:focus-visible { outline: 2px solid var(--adm-accent)
 @media (prefers-reduced-motion: reduce) {
     .adm-palette-chevron { transition: none; }
 }
+
+#changelist-filter > div:last-child {
+  position: sticky;
+  top: 5rem;
+  height: calc(100vh - 12rem);
+  height: calc(100dvh - 12rem);
+}

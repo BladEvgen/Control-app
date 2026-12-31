@@ -312,6 +312,7 @@ INSTALLED_APPS = [
     "daphne",
     "channels",
     "unfold",
+    "unfold.contrib.filters",
     "django.contrib.admin",
     "django.contrib.auth",
     "django.contrib.contenttypes",
@@ -532,6 +533,7 @@ AUTH_PASSWORD_VALIDATORS = [
 
 # Язык и часовой пояс
 LANGUAGE_CODE = "ru"
+DATE_INPUT_FORMATS = ["%d.%m.%Y", "%Y-%m-%d"]
 TIME_ZONE = "Asia/Almaty"
 USE_I18N = True
 LOCALE_PATHS = [BASE_DIR / "locale"]

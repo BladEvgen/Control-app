@@ -18,13 +18,26 @@ from urllib.parse import quote
 
 from django.conf import settings
 from django.contrib import admin, messages
-from django.contrib.admin import SimpleListFilter
+from django.contrib.admin.utils import get_fields_from_path
 from django.contrib.auth import logout
 from django.core.cache import cache
 from django.core.exceptions import PermissionDenied, ValidationError
 from django.core.paginator import Paginator
 from django.db import transaction
-from django.db.models import Case, Count, F, IntegerField, Q, Value, When
+from django.db.models import (
+    BooleanField,
+    Case,
+    Count,
+    DateField,
+    DateTimeField,
+    DecimalField,
+    F,
+    FloatField,
+    IntegerField,
+    Q,
+    Value,
+    When,
+)
 from django.db.utils import DatabaseError, OperationalError
 from django.http import HttpResponse, HttpResponseBadRequest
 from django.shortcuts import redirect
@@ -32,16 +45,27 @@ from django.template.loader import render_to_string
 from django.urls import path, reverse
 from django.utils import timezone
 from django.utils.dateparse import parse_date, parse_datetime
+from django.utils.dates import MONTHS
 from django.utils.decorators import method_decorator
 from django.utils.formats import date_format
 from django.utils.html import format_html, format_html_join
 from django.utils.http import url_has_allowed_host_and_scheme
 from django.views.decorators.http import require_POST
 from django_admin_geomap import ModelAdmin as GeoModelAdmin
-from unfold.admin import ModelAdmin as UnfoldModelAdmin
+from unfold.admin import ModelAdmin as BaseUnfoldModelAdmin
 from unfold.admin import StackedInline, TabularInline
+from unfold.contrib.filters.admin import (
+    BooleanRadioFilter,
+    ChoicesDropdownFilter,
+    DropdownFilter,
+    RangeDateFilter,
+    RelatedDropdownFilter,
+    SingleNumericFilter,
+)
+from unfold.contrib.filters.forms import RangeDateForm
 from unfold.decorators import display
 from unfold.sites import UnfoldAdminSite
+from unfold.utils import parse_date_str
 
 from django_settings.admin_theme import PALETTE_COOKIE_NAME, palette_choices, selected_palette
 from monitoring_app import utils as monitoring_utils
@@ -129,11 +153,8 @@ def _shift_month_start(current_month_start: date, months_back: int) -> date:
     return current_month_start.replace(year=year, month=month, day=1)
 
 
-def _parse_admin_iso_date(raw) -> date | None:
-    try:
-        return datetime.strptime(str(raw or "").strip()[:10], "%Y-%m-%d").date()
-    except ValueError:
-        return None
+def _parse_admin_date(raw) -> date | None:
+    return parse_date_str(str(raw or "").strip())
 
 
 def _aware_day_bounds(start_day: date, end_day: date):
@@ -255,7 +276,78 @@ def _format_staffattendance_effective_duration(record) -> str | None:
     return f"{hours:d}ч {minutes:02d}м"
 
 
-class UsedFilter(admin.SimpleListFilter):
+class DayRangeFilter(RangeDateFilter):
+    """Даты «с–по» включительно. У DateTimeField сутки местные, последний день входит целиком."""
+
+    def bounds(self):
+        return [
+            parse_date_str(str(self.used_parameters.get(str(name)) or ""))
+            for name in self.expected_parameters()
+        ]
+
+    def queryset(self, request, queryset):
+        start, end = self.bounds()
+        if isinstance(self.field, DateTimeField):
+            start = start and _aware_day_bounds(start, start)[0]
+            end = end and _aware_day_bounds(end, end)[1]
+        if start:
+            queryset = queryset.filter(**{f"{self.field_path}__gte": start})
+        if end:
+            queryset = queryset.filter(**{f"{self.field_path}__lte": end})
+        return queryset
+
+
+class RelatedOnlyDropdownFilter(RelatedDropdownFilter, admin.RelatedOnlyFieldListFilter):
+    """Только значения, которые реально встречаются в списке."""
+
+
+def _unfold_field_filter(model, item):
+    """Поле из list_filter → фильтр Unfold по типу поля; явно заданный фильтр не трогаем."""
+    if not isinstance(item, str):
+        return item
+    field = get_fields_from_path(model, item)[-1]
+    if field.choices:
+        return item, ChoicesDropdownFilter
+    if isinstance(field, BooleanField):
+        return item, BooleanRadioFilter
+    if isinstance(field, DateField):
+        return item, DayRangeFilter
+    if field.is_relation:
+        return item, RelatedDropdownFilter
+    if isinstance(field, (IntegerField, DecimalField, FloatField)):
+        return item, SingleNumericFilter
+    return item
+
+
+class UnfoldModelAdmin(BaseUnfoldModelAdmin):
+    """Во всех разделах одна панель фильтров: выбрать всё нужное и один раз нажать «Применить»."""
+
+    list_filter_submit = True
+    show_facets = admin.ShowFacets.NEVER
+
+    def get_list_filter(self, request):
+        return [_unfold_field_filter(self.model, f) for f in super().get_list_filter(request)]
+
+
+class FieldValuesFilter(DropdownFilter):
+    """Значения текстового поля, которые есть в базе; новые появляются сами."""
+
+    EMPTY = "-"
+    empty_label = "Не указано"
+
+    def lookups(self, request, model_admin):
+        name = self.parameter_name
+        values = model_admin.model.objects.order_by(name).values_list(name, flat=True).distinct()
+        return [(value or self.EMPTY, value or self.empty_label) for value in values]
+
+    def queryset(self, request, queryset):
+        if not self.value():
+            return queryset
+        value = "" if self.value() == self.EMPTY else self.value()
+        return queryset.filter(**{f"{self.parameter_name}": value})
+
+
+class UsedFilter(DropdownFilter):
     title = "Статус использования"
     parameter_name = "used"
 
@@ -273,196 +365,133 @@ class UsedFilter(admin.SimpleListFilter):
         return queryset
 
 
-class DepartmentHierarchyFilter(SimpleListFilter):
-    title = "Отдел"
-    parameter_name = "department_hierarchy"
+class DepartmentFilter(DropdownFilter):
+    """Подразделение вместе со всеми вложенными."""
+
+    title = "Подразделение"
+    parameter_name = "staff_department"
+    department_path = "staff__department"
 
     def lookups(self, request, model_admin):
-        cache_key = "department_hierarchy_lookups"
-        lookup_list = cache.get(cache_key)
-
-        if lookup_list is None:
-            departments = ChildDepartment.objects.all().select_related("parent")
-            hierarchy = self.build_hierarchy(departments)
-            lookup_list = self.get_department_choices(hierarchy)
-            cache.set(cache_key, lookup_list, 3600)
-
-        return lookup_list
-
-    def queryset(self, request, queryset):
-        if self.value():
-            department_ids = self.get_all_descendants(self.value())
-            return queryset.filter(department__in=department_ids)
-        return queryset
-
-    def build_hierarchy(self, departments):
-        hierarchy = defaultdict(list)
-        for dept in departments:
-            hierarchy[dept.parent_id].append(dept)
-        return hierarchy
-
-    def get_all_descendants(self, department_id):
-        cache_key = f"department_descendants_{department_id}"
-        descendants = cache.get(cache_key)
-
-        if descendants is None:
-            try:
-                dept_id = int(department_id)
-            except (ValueError, TypeError):
-                dept_id = department_id
-
-            descendants = {dept_id, *ChildDepartment(pk=dept_id).subtree_ids()}
-            cache.set(cache_key, descendants, 3600)
-
-        return descendants
-
-    def get_department_choices(self, hierarchy, parent_id=None, level=0):
-        choices = []
-        if parent_id is None:
-            root_departments = hierarchy[None]
-        else:
-            root_departments = hierarchy.get(parent_id, [])
-
-        for dept in root_departments:
-            indent = "—" * level
-            choices.append((dept.id, f"{indent} {dept.name}"))
-            choices.extend(self.get_department_choices(hierarchy, dept.id, level + 1))
-
+        choices = cache.get("department_filter_choices")
+        if choices is None:
+            by_parent = defaultdict(list)
+            for pk, name, parent_id in ChildDepartment.objects.order_by("name").values_list(
+                "id", "name", "parent_id"
+            ):
+                by_parent[parent_id].append((pk, name))
+            choices = self._walk(by_parent, None, "")
+            cache.set("department_filter_choices", choices, 3600)
         return choices
 
+    def _walk(self, by_parent, parent_id, indent):
+        choices = []
+        for pk, name in by_parent[parent_id]:
+            choices.append((pk, f"{indent} {name}".strip()))
+            choices.extend(self._walk(by_parent, pk, indent + "—"))
+        return choices
 
-class DateRangeFilter(admin.SimpleListFilter):
-    """A filter for date ranges"""
+    def queryset(self, request, queryset):
+        if not self.value():
+            return queryset
+        ids = ChildDepartment(pk=self.value()).subtree_ids()
+        return queryset.filter(**{f"{self.department_path}__in": ids})
+
+
+class StaffDepartmentFilter(DepartmentFilter):
+    parameter_name = "department_hierarchy"
+    department_path = "department"
+
+
+def _period_bounds(period: str | None, today: date) -> tuple[date, date] | None:
+    def month_end(day: date) -> date:
+        return day.replace(day=monthrange(day.year, day.month)[1])
+
+    monday = today - timedelta(days=today.weekday())
+    month = today.replace(day=1)
+    prev_month_end = month - timedelta(days=1)
+    quarter = date(today.year, 3 * ((today.month - 1) // 3) + 1, 1)
+    return {
+        "today": (today, today),
+        "yesterday": (today - timedelta(days=1), today - timedelta(days=1)),
+        "last_14": (today - timedelta(days=13), today),
+        "last_30": (today - timedelta(days=29), today),
+        "this_week": (monday, monday + timedelta(days=6)),
+        "last_week": (monday - timedelta(days=7), monday - timedelta(days=1)),
+        "this_month": (month, month_end(month)),
+        "last_month": (prev_month_end.replace(day=1), prev_month_end),
+        "this_quarter": (quarter, month_end(quarter.replace(month=quarter.month + 2))),
+        "this_year": (date(today.year, 1, 1), date(today.year, 12, 31)),
+    }.get(period or "")
+
+
+def _has_exact_dates(request) -> bool:
+    return bool(request.GET.get("date_at_from") or request.GET.get("date_at_to"))
+
+
+class PeriodFilter(DropdownFilter):
+    """Готовые периоды по date_at. Точные даты «с–по», если заданы, важнее."""
 
     title = "Период"
     parameter_name = "date_range"
 
     def lookups(self, request, model_admin):
-        return (
-            ("last_14", "Последние 14 календарных дней"),
-            ("last_30", "Последние 30 календарных дней"),
+        return [
             ("today", "Сегодня"),
             ("yesterday", "Вчера"),
             ("this_week", "Эта неделя"),
             ("last_week", "Прошлая неделя"),
+            ("last_14", "Последние 14 дней"),
+            ("last_30", "Последние 30 дней"),
             ("this_month", "Этот месяц"),
             ("last_month", "Прошлый месяц"),
             ("this_quarter", "Этот квартал"),
             ("this_year", "Этот год"),
-            ("all", "Все даты (медленно на больших таблицах)"),
-        )
+        ]
+
+    def row_date(self, day: date) -> date:
+        return day
 
     def queryset(self, request, queryset):
-        today = timezone.localdate()
-        one = timedelta(days=1)
-        is_skud = queryset.model == StaffAttendance
-
-        if self.value() == "all":
+        bounds = _period_bounds(self.value(), timezone.localdate())
+        if bounds is None or _has_exact_dates(request):
             return queryset
-        if self.value() == "last_14":
-            end_wd = today
-            start_wd = today - timedelta(days=13)
-            if is_skud:
-                return queryset.filter(
-                    date_at__gte=attendance_day.sa_date_at(start_wd),
-                    date_at__lte=attendance_day.sa_date_at(end_wd),
-                )
-            return queryset.filter(date_at__gte=start_wd, date_at__lte=end_wd)
-        if self.value() == "last_30":
-            end_wd = today
-            start_wd = today - timedelta(days=29)
-            if is_skud:
-                return queryset.filter(
-                    date_at__gte=attendance_day.sa_date_at(start_wd),
-                    date_at__lte=attendance_day.sa_date_at(end_wd),
-                )
-            return queryset.filter(date_at__gte=start_wd, date_at__lte=end_wd)
-        if self.value() == "today":
-            row_day = attendance_day.sa_date_at(today) if is_skud else today
-            return queryset.filter(date_at=row_day)
-        elif self.value() == "yesterday":
-            row_day = today if is_skud else today - one
-            return queryset.filter(date_at=row_day)
-        elif self.value() == "this_week":
-            week_start = today - timedelta(days=today.weekday())
-            week_end = week_start + timedelta(days=6)
-            if is_skud:
-                return queryset.filter(
-                    date_at__gte=attendance_day.sa_date_at(week_start),
-                    date_at__lte=attendance_day.sa_date_at(week_end),
-                )
-            return queryset.filter(date_at__gte=week_start, date_at__lte=week_end)
-        elif self.value() == "last_week":
-            week_start = today - timedelta(days=today.weekday() + 7)
-            week_end = week_start + timedelta(days=6)
-            if is_skud:
-                return queryset.filter(
-                    date_at__gte=attendance_day.sa_date_at(week_start),
-                    date_at__lte=attendance_day.sa_date_at(week_end),
-                )
-            return queryset.filter(date_at__gte=week_start, date_at__lte=week_end)
-        elif self.value() == "this_month":
-            first = today.replace(day=1)
-            last_dom = monthrange(today.year, today.month)[1]
-            last = today.replace(day=last_dom)
-            if is_skud:
-                return queryset.filter(
-                    date_at__gte=attendance_day.sa_date_at(first),
-                    date_at__lte=attendance_day.sa_date_at(last),
-                )
-            return queryset.filter(date_at__year=today.year, date_at__month=today.month)
-        elif self.value() == "last_month":
-            first_this = today.replace(day=1)
-            last_prev = first_this - one
-            first_prev = last_prev.replace(day=1)
-            last_prev_dom = monthrange(first_prev.year, first_prev.month)[1]
-            last_prev = first_prev.replace(day=last_prev_dom)
-            if is_skud:
-                return queryset.filter(
-                    date_at__gte=attendance_day.sa_date_at(first_prev),
-                    date_at__lte=attendance_day.sa_date_at(last_prev),
-                )
-            last_month = today.month - 1 if today.month > 1 else 12
-            year = today.year if today.month > 1 else today.year - 1
-            return queryset.filter(date_at__year=year, date_at__month=last_month)
-        elif self.value() == "this_quarter":
-            quarter = (today.month - 1) // 3 + 1
-            first_month = 3 * quarter - 2
-            first_day = date(today.year, first_month, 1)
-            last_month_of_q = first_month + 2
-            last_dom = monthrange(today.year, last_month_of_q)[1]
-            last_day = date(today.year, last_month_of_q, last_dom)
-            if is_skud:
-                return queryset.filter(
-                    date_at__gte=attendance_day.sa_date_at(first_day),
-                    date_at__lte=attendance_day.sa_date_at(last_day),
-                )
-            return queryset.filter(
-                date_at__year=today.year,
-                date_at__month__gte=first_month,
-                date_at__month__lte=first_month + 2,
-            )
-        elif self.value() == "this_year":
-            if is_skud:
-                return queryset.filter(
-                    date_at__gte=attendance_day.sa_date_at(date(today.year, 1, 1)),
-                    date_at__lte=attendance_day.sa_date_at(date(today.year, 12, 31)),
-                )
-            return queryset.filter(date_at__year=today.year)
-        return queryset
+        return queryset.filter(
+            date_at__gte=self.row_date(bounds[0]), date_at__lte=self.row_date(bounds[1])
+        )
 
 
-class StaffAttendanceRowZoneFilter(admin.SimpleListFilter):
-    """Скрытие строк без зон — раньше задавалось GET exclude_unknown=yes."""
-
-    title = "Строки без зоны (вход/выход)"
-    parameter_name = "staff_row_zone"
+class SkudPeriodFilter(PeriodFilter):
+    all_option = ["", "Последние 14 дней (по умолчанию)"]
 
     def lookups(self, request, model_admin):
-        return (
-            ("hide", "Скрывать пустые и Unknown (быстрее)"),
-            ("show", "Показать все строки"),
-        )
+        periods = [row for row in super().lookups(request, model_admin) if row[0] != "last_14"]
+        return [*periods, ("all", "Все даты (медленно)")]
+
+    def row_date(self, day):
+        return attendance_day.sa_date_at(day)
+
+
+class SkudDayRangeFilter(DayRangeFilter):
+    """Дни смены: строка СКУД хранится следующим днём, поэтому границы сдвигаем."""
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        self.title = "День смены"
+
+    def bounds(self):
+        return [day and attendance_day.sa_date_at(day) for day in super().bounds()]
+
+
+class StaffAttendanceRowZoneFilter(DropdownFilter):
+    """Скрытие строк без зон — раньше задавалось GET exclude_unknown=yes."""
+
+    title = "Строки без зоны"
+    parameter_name = "staff_row_zone"
+    all_option = ["", "Скрыть (по умолчанию, быстрее)"]
+
+    def lookups(self, request, model_admin):
+        return (("show", "Показать"),)
 
     def queryset(self, request, queryset):
         if queryset.model != StaffAttendance:
@@ -480,14 +509,14 @@ class StaffAttendanceRowZoneFilter(admin.SimpleListFilter):
         return queryset.exclude(reduce(or_, q_conditions))
 
 
-class StaffAttendanceSkudDataFilter(admin.SimpleListFilter):
-    title = "Данные СКУД (время / секунды)"
+class StaffAttendanceSkudDataFilter(DropdownFilter):
+    title = "Данные СКУД"
     parameter_name = "staff_skud_data"
 
     def lookups(self, request, model_admin):
         return (
-            ("has", "Есть first_in или effective_work_seconds"),
-            ("empty", "Нет ни времени, ни секунд"),
+            ("has", "Есть время прихода или отработки"),
+            ("empty", "Нет данных"),
         )
 
     def queryset(self, request, queryset):
@@ -505,7 +534,7 @@ class StaffAttendanceSkudDataFilter(admin.SimpleListFilter):
         return queryset
 
 
-class ArchivedStaffFilter(admin.SimpleListFilter):
+class ArchivedStaffFilter(DropdownFilter):
     """Показывать всех, только активных или только архивных.
 
     По умолчанию — все: админка единственное место, где архивных видно
@@ -527,8 +556,8 @@ class ArchivedStaffFilter(admin.SimpleListFilter):
         return queryset
 
 
-class AttendanceStatusFilter(admin.SimpleListFilter):
-    title = "Статус присутствия"
+class AttendanceStatusFilter(DropdownFilter):
+    title = "Присутствие сегодня"
     parameter_name = "attendance_status"
 
     def lookups(self, request, model_admin):
@@ -760,7 +789,7 @@ class APIKeyAdmin(UnfoldModelAdmin):
         "is_active",
         "staff_sync_allowed",
     )
-    list_filter = ("created_at", "created_by", "is_active", "staff_sync_allowed")
+    list_filter = ("is_active", "staff_sync_allowed", "created_by", "created_at")
     list_editable = ("is_active", "staff_sync_allowed")
     search_fields = ("key_name", "created_by__username")
     ordering = ("-created_at", "key_name")
@@ -958,7 +987,7 @@ class ChildDepartmentAdmin(UnfoldModelAdmin):
     )
     search_fields = ("name", "parent__name")
     ordering = ("name",)
-    list_filter = ("parent",)
+    list_filter = (("parent", RelatedOnlyDropdownFilter),)
     readonly_fields = ("date_of_creation", "staff_count")
     list_display_links = ("id", "name")
 
@@ -1084,10 +1113,10 @@ class StaffAdmin(UnfoldModelAdmin):
     list_display_links = ("pin", "full_name")
     list_per_page = 50
     list_filter = (
-        ArchivedStaffFilter,
-        DepartmentHierarchyFilter,
-        "positions",
+        StaffDepartmentFilter,
         AttendanceStatusFilter,
+        ArchivedStaffFilter,
+        "positions",
     )
     search_fields = ("pin", "surname", "name", "department__name")
     autocomplete_fields = ("user",)
@@ -1433,9 +1462,9 @@ class StaffFaceMaskAdmin(UnfoldModelAdmin):
         "staff_avatar",
     )
     list_filter = (
+        DepartmentFilter,
         "created_at",
         "updated_at",
-        monitoring_utils.HierarchicalDepartmentFilter,
     )
     ordering = (
         "staff__department",
@@ -1571,7 +1600,7 @@ class SingletonSettingsAdmin(UnfoldModelAdmin):
     """
 
     warn_unsaved_form = True
-    examples: dict[str, str] = {}  # вкладка → имя примера в settings_admin.js
+    examples: dict[str, str] = {}
 
     class Media:
         css = {"all": ("admin/css/settings_admin.css",)}
@@ -1860,12 +1889,17 @@ class SystemSettingsAdmin(SingletonSettingsAdmin):
         return HttpResponse(audio, content_type="audio/mpeg")
 
 
+class SkudDeviceAreaFilter(FieldValuesFilter):
+    title = "Зона"
+    parameter_name = "area"
+
+
 @admin.register(SkudDevice, site=admin_site)
 class SkudDeviceAdmin(UnfoldModelAdmin):
     change_list_template = "admin/monitoring_app/skuddevice/change_list.html"
     list_display = ("serial", "area", "role", "hint", "manual_direction", "last_seen")
     list_editable = ("role", "manual_direction")
-    list_filter = ("role", "area")
+    list_filter = ("role", SkudDeviceAreaFilter)
     search_fields = ("serial", "area")
     sortable_by = ()
     readonly_fields = ("hint", "last_seen")
@@ -2014,10 +2048,11 @@ class StaffAttendanceAdmin(UnfoldModelAdmin):
         "absence_reason_display",
     )
     list_filter = (
-        StaffAttendanceRowZoneFilter,
+        SkudPeriodFilter,
+        ("date_at", SkudDayRangeFilter),
+        DepartmentFilter,
         StaffAttendanceSkudDataFilter,
-        DateRangeFilter,
-        monitoring_utils.HierarchicalDepartmentFilter,
+        StaffAttendanceRowZoneFilter,
         "absence_reason",
     )
     search_fields = (
@@ -2408,7 +2443,7 @@ class StaffAttendanceAdmin(UnfoldModelAdmin):
         )
         qs = qs.defer("staff__avatar")
         if getattr(request, "staffattendance_changelist", False):
-            if "date_range" not in request.GET:
+            if "date_range" not in request.GET and not _has_exact_dates(request):
                 today = timezone.localdate()
                 start_wd = today - timedelta(days=13)
                 qs = qs.filter(
@@ -2509,7 +2544,7 @@ class StaffAttendanceAdmin(UnfoldModelAdmin):
         js = ("admin/js/attendance_admin.js",)
 
 
-class PhotoEffectiveStatusFilter(SimpleListFilter):
+class PhotoEffectiveStatusFilter(DropdownFilter):
     title = "Итог фото"
     parameter_name = "photo_effective_status"
 
@@ -2528,7 +2563,7 @@ class PhotoEffectiveStatusFilter(SimpleListFilter):
     def queryset(self, request, queryset):
         _ = request
         value = self.value()
-        if value is None:
+        if not value:
             return queryset
 
         if value == LessonAttendance.PHOTO_SPOOF_STATUS_CLEAN:
@@ -2568,6 +2603,12 @@ class PhotoEffectiveStatusFilter(SimpleListFilter):
             photo_manual_verdict=LessonAttendance.PHOTO_MANUAL_VERDICT_NONE,
             photo_spoof_status=value,
         )
+
+
+class LessonSourceFilter(FieldValuesFilter):
+    title = "Источник"
+    parameter_name = "source"
+    empty_label = "Не записан"
 
 
 class LessonAttendanceCaptureMetaInline(StackedInline):
@@ -2616,6 +2657,7 @@ class LessonAttendanceAdmin(GeoModelAdmin, UnfoldModelAdmin):
     geomap_autozoom = "15.9"
 
     readonly_fields = (
+        "source",
         "latitude",
         "longitude",
         "first_in",
@@ -2663,7 +2705,7 @@ class LessonAttendanceAdmin(GeoModelAdmin, UnfoldModelAdmin):
                         "formatted_duration_seconds",
                     ),
                     "photo_preview",
-                    "date_at",
+                    ("date_at", "source"),
                 ),
                 "classes": ("wide",),
             },
@@ -2744,6 +2786,7 @@ class LessonAttendanceAdmin(GeoModelAdmin, UnfoldModelAdmin):
         "formatted_last_out",
         "lesson_duration",
         "date_at",
+        "source",
         "has_photo",
         "photo_effective_status_badge",
         "photo_antifraud_list_compact",
@@ -2752,9 +2795,11 @@ class LessonAttendanceAdmin(GeoModelAdmin, UnfoldModelAdmin):
     list_display_links = ("staff", "photo_effective_status_badge")
 
     list_filter = (
+        PeriodFilter,
+        "date_at",
+        DepartmentFilter,
         PhotoEffectiveStatusFilter,
-        DateRangeFilter,
-        monitoring_utils.HierarchicalDepartmentFilter,
+        LessonSourceFilter,
         "photo_manual_verdict",
     )
 
@@ -3390,68 +3435,54 @@ class ClassLocationAdmin(GeoModelAdmin, UnfoldModelAdmin):
     readonly_fields = ("created_at", "updated_at", "attendance_stats")
     save_on_top = True
 
-    class AttendancePeriodFilter(SimpleListFilter):
+    class AttendancePeriodFilter(DropdownFilter):
         title = "Период посещаемости"
         parameter_name: str = "attendance_period"
-        template = "admin/attendance_period_filter.html"
-
-        def __init__(self, request, params, model, model_admin):
-            raw_from = params.pop("attendance_from", None)
-            raw_to = params.pop("attendance_to", None)
-            self.date_from = (raw_from[-1] if raw_from else "") or ""
-            self.date_to = (raw_to[-1] if raw_to else "") or ""
-            super().__init__(request, params, model, model_admin)
+        all_option = ["", "6 месяцев (по умолчанию)"]
 
         def lookups(self, request, model_admin):
             _ = request
             _ = model_admin
             return (
-                ("6m", "6 месяцев"),
-                ("academic", "Учебный год (1 сен — 31 июл)"),
-                ("this_year", "Этот год"),
                 ("this_month", "Этот месяц"),
                 ("30", "30 дней"),
                 ("90", "90 дней"),
-                ("180", "180 дней"),
                 ("365", "365 дней"),
+                ("this_year", "Этот год"),
+                ("academic", "Учебный год (1 сен — 31 июл)"),
             )
 
         def queryset(self, request, queryset):
             _ = request
             return queryset
 
-        def choices(self, changelist):
-            custom = bool(
-                _parse_admin_iso_date(self.date_from) or _parse_admin_iso_date(self.date_to)
-            )
-            yield {
-                "selected": self.value() is None and not custom,
-                "query_string": changelist.get_query_string(
-                    remove=[
-                        self.parameter_name,
-                        "attendance_from",
-                        "attendance_to",
-                    ]
-                ),
-                "display": "Все",
-            }
-            if custom:
-                yield {
-                    "selected": True,
-                    "query_string": changelist.get_query_string(),
-                    "display": f"{self.date_from or '…'} — {self.date_to or '…'}",
-                }
-            for lookup, title in self.lookup_choices:
-                yield {
-                    "selected": not custom and self.value() == str(lookup),
-                    "query_string": changelist.get_query_string(
-                        {self.parameter_name: lookup},
-                        remove=["attendance_from", "attendance_to"],
-                    ),
-                    "display": title,
-                }
+    class AttendanceDatesFilter(admin.ListFilter):
+        """Точные даты для счётчика посещений; важнее готового периода."""
 
-    class AttendanceVolumeFilter(SimpleListFilter):
+        title = "Посещения за даты"
+        template = RangeDateFilter.template
+
+        def __init__(self, request, params, model, model_admin):
+            super().__init__(request, params, model, model_admin)
+            for name in self.expected_parameters():
+                raw = params.pop(name, None)
+                if raw and raw[-1]:
+                    self.used_parameters[name] = raw[-1]
+
+        def has_output(self):
+            return True
+
+        def expected_parameters(self):
+            return ["attendance_from", "attendance_to"]
+
+        def queryset(self, request, queryset):
+            _ = request
+            return queryset
+
+        def choices(self, changelist):
+            yield {"form": RangeDateForm(name="attendance", data=self.used_parameters)}
+
+    class AttendanceVolumeFilter(DropdownFilter):
         title = "Активность локации"
         parameter_name = "attendance_volume"
 
@@ -3526,6 +3557,7 @@ class ClassLocationAdmin(GeoModelAdmin, UnfoldModelAdmin):
     )
     list_filter = (
         AttendancePeriodFilter,
+        AttendanceDatesFilter,
         AttendanceVolumeFilter,
         "created_at",
     )
@@ -3652,8 +3684,8 @@ class ClassLocationAdmin(GeoModelAdmin, UnfoldModelAdmin):
     def _resolve_attendance_period_window(self, request):
         today = timezone.localdate()
         now = timezone.now()
-        from_date = _parse_admin_iso_date(request.GET.get("attendance_from"))
-        to_date = _parse_admin_iso_date(request.GET.get("attendance_to"))
+        from_date = _parse_admin_date(request.GET.get("attendance_from"))
+        to_date = _parse_admin_date(request.GET.get("attendance_to"))
         if from_date or to_date:
             if to_date is None:
                 to_date = today
@@ -4155,7 +4187,7 @@ admin_site.register(ClassLocation, ClassLocationAdmin)
 
 @admin.register(PublicHoliday, site=admin_site)
 class PublicHolidayAdmin(UnfoldModelAdmin):
-    class HolidayPeriodFilter(SimpleListFilter):
+    class HolidayPeriodFilter(DropdownFilter):
         title = "Период"
         parameter_name = "holiday_period"
 
@@ -4186,7 +4218,7 @@ class PublicHolidayAdmin(UnfoldModelAdmin):
                 return queryset.filter(date__lt=today)
             return queryset
 
-    class HolidayYearFilter(SimpleListFilter):
+    class HolidayYearFilter(DropdownFilter):
         title = "Год"
         parameter_name = "holiday_year"
 
@@ -4201,14 +4233,14 @@ class PublicHolidayAdmin(UnfoldModelAdmin):
                 return queryset
             return queryset.filter(date__year=value)
 
-    class HolidayMonthFilter(SimpleListFilter):
+    class HolidayMonthFilter(DropdownFilter):
         title = "Месяц"
         parameter_name = "holiday_month"
 
         def lookups(self, request, model_admin):
             _ = request
             _ = model_admin
-            return [(str(month), month_abbr[month]) for month in range(1, 13)]
+            return [(str(month), name) for month, name in MONTHS.items()]
 
         def queryset(self, request, queryset):
             _ = request
@@ -4370,7 +4402,7 @@ class AbsentReasonAdmin(UnfoldModelAdmin):
         "has_document",
     )
     list_filter = (
-        monitoring_utils.HierarchicalDepartmentFilter,
+        DepartmentFilter,
         "reason",
         "approved",
         "start_date",

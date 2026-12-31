@@ -22,6 +22,7 @@ from django.core.files.uploadedfile import SimpleUploadedFile
 from django.test import RequestFactory, SimpleTestCase, TestCase, override_settings
 from django.urls import reverse
 from django.utils import timezone
+from django.utils.formats import date_format
 from rest_framework import status
 from rest_framework.authtoken.models import Token
 from rest_framework.test import APITestCase
@@ -34,6 +35,8 @@ from monitoring_app.admin import (
     ClassLocationAdmin,
     PublicHolidayAdmin,
     StaffAdmin,
+    UnfoldModelAdmin,
+    _period_bounds,
     admin_site,
 )
 from monitoring_app.attendance_fetcher import (
@@ -64,6 +67,7 @@ from monitoring_app.models import (
     FaceSettings,
     LessonAttendance,
     LessonAttendanceCaptureMeta,
+    PasswordResetToken,
     Position,
     PublicHoliday,
     RemoteWork,
@@ -1380,6 +1384,131 @@ class AdminPagesSmokeTest(TestCase):
         self.assertIn("Фото на проверке", index)
         self.assertIn("Персонал и отделы", index)
 
+    def test_lesson_attendance_filters_combine_in_one_submit(self):
+        self.client.force_login(User.objects.create_superuser("a", "a@example.com", "pass12345"))
+        root = ChildDepartment.objects.create(id="ROOT-F", name="Факультет")
+        group = ChildDepartment.objects.create(id="GROUP-F", name="СФ24 311", parent=root)
+        staff = Staff.objects.create(pin="S1S", name="A", surname="B", department=group)
+        today = timezone.localdate()
+        for source, day in (
+            ("dot.medkrmu.kz", today),
+            ("commander.medkrmu.kz", today),
+            ("", today - timedelta(days=40)),
+        ):
+            LessonAttendance.objects.create(
+                staff=staff,
+                tutor_id=1,
+                tutor="T",
+                first_in=timezone.now(),
+                latitude=1,
+                longitude=1,
+                date_at=day,
+                source=source,
+            )
+        old = date_format(today - timedelta(days=40), "SHORT_DATE_FORMAT")
+        empty = {"date_range": "", "photo_effective_status": "", "staff_department": ""}
+        cases = [
+            (empty, 3),
+            ({"source": "-"}, 1),
+            ({"source": "dot.medkrmu.kz", "date_range": "today"}, 1),
+            ({"staff_department": "ROOT-F", "date_range": "today"}, 2),
+            ({"date_at_from": old, "date_at_to": old}, 1),
+            ({"photo_effective_status": "suspicious"}, 0),
+        ]
+        for params, expected in cases:
+            with self.subTest(params=params):
+                page = self.client.get("/admin/monitoring_app/lessonattendance/", params)
+                self.assertEqual(page.context["cl"].result_count, expected)
+
+
+class AdminFiltersTest(TestCase):
+    def setUp(self):
+        cache.clear()
+        self.user = User.objects.create_superuser("admin-filters", "a@example.com", "pass12345")
+        self.client.force_login(self.user)
+        self.root = ChildDepartment.objects.create(id="ROOT-F", name="Факультет")
+        group = ChildDepartment.objects.create(id="GROUP-F", name="Группа", parent=self.root)
+        self.staff = Staff.objects.create(pin="S1S", name="A", surname="B", department=group)
+
+    def _count(self, model, **params):
+        page = self.client.get(f"/admin/monitoring_app/{model}/", params)
+        self.assertEqual(page.status_code, 200, params)
+        return page.context["cl"].result_count
+
+    def test_every_filter_of_every_section_accepts_its_own_values(self):
+        PublicHoliday.objects.create(date=timezone.localdate(), name="Праздник")
+        SkudDevice.objects.create(serial="T1", area="Зона 1")
+        checked = 0
+        for model, model_admin in admin_site._registry.items():
+            if not (model_admin.list_filter and isinstance(model_admin, UnfoldModelAdmin)):
+                continue
+            url = reverse(f"admin:{model._meta.app_label}_{model._meta.model_name}_changelist")
+            page = self.client.get(url)
+            self.assertContains(page, 'id="filter-form"', msg_prefix=url)
+            for spec in page.context["cl"].filter_specs:
+                form = next(iter(spec.choices(page.context["cl"])))["form"]
+                for name, field in form.fields.items():
+                    values = [str(value) for value, _label in getattr(field, "choices", []) if value]
+                    if name == "photo_effective_status":
+                        # Поиск по JSON-тегам SQLite не умеет
+                        values = [v for v in values if "review" not in v]
+                    for value in values or ["31.12.2026" if "Date" in type(field).__name__ else "1"]:
+                        with self.subTest(url=url, name=name, value=value):
+                            response = self.client.get(url, {name: value})
+                            self.assertEqual(response.status_code, 200)
+                            checked += 1
+        self.assertGreater(checked, 80)
+
+    def test_date_range_includes_whole_last_day(self):
+        token = PasswordResetToken.objects.create(user=self.user)
+        late = timezone.make_aware(datetime(2026, 12, 10, 23, 30))
+        PasswordResetToken.objects.filter(pk=token.pk).update(created_at=late)
+        name = "passwordresettoken"
+        self.assertEqual(self._count(name, created_at_from="10.12.2026", created_at_to="10.12.2026"), 1)
+        self.assertEqual(self._count(name, created_at_from="11.12.2026"), 0)
+        self.assertEqual(self._count(name, created_at_to="09.12.2026"), 0)
+
+    def test_skud_dates_mean_shift_day_and_override_default_period(self):
+        # Смена 10.03 лежит в базе строкой за 11.03
+        StaffAttendance.objects.create(
+            staff=self.staff,
+            date_at=date(2026, 3, 11),
+            first_in=timezone.make_aware(datetime(2026, 3, 10, 9)),
+            area_name_in="A",
+            area_name_out="A",
+        )
+        self.assertEqual(self._count("staffattendance"), 0)
+        self.assertEqual(self._count("staffattendance", date_range="all"), 1)
+        day = {"date_at_from": "10.03.2026", "date_at_to": "10.03.2026"}
+        self.assertEqual(self._count("staffattendance", **day), 1)
+        self.assertEqual(self._count("staffattendance", date_range="today", **day), 1)
+        self.assertEqual(self._count("staffattendance", date_at_from="11.03.2026"), 0)
+
+    def test_department_filter_includes_nested(self):
+        self.assertEqual(self._count("staff", department_hierarchy=self.root.pk), 1)
+        self.assertEqual(self._count("staff", department_hierarchy="NO-SUCH"), 0)
+
+    def test_filter_form_keeps_search_but_not_page_number(self):
+        page = self.client.get("/admin/monitoring_app/staff/", {"q": "B", "p": "1"})
+        self.assertContains(page, '<input type="hidden" name="q" value="B">', html=True)
+        self.assertNotContains(page, 'type="hidden" name="p"')
+
+    def test_period_bounds(self):
+        today = date(2026, 12, 31)
+        self.assertEqual(
+            _period_bounds("last_month", today), (date(2026, 11, 1), date(2026, 11, 30))
+        )
+        self.assertEqual(
+            _period_bounds("this_quarter", today), (date(2026, 10, 1), date(2026, 12, 31))
+        )
+        self.assertEqual(
+            _period_bounds("last_week", today), (date(2026, 12, 21), date(2026, 12, 27))
+        )
+        self.assertEqual(
+            _period_bounds("last_month", date(2027, 1, 5)), (date(2026, 12, 1), date(2026, 12, 31))
+        )
+        self.assertIsNone(_period_bounds("all", today))
+
 
 class AttendanceCacheScopeTest(TestCase):
     def test_drops_only_keys_touching_changed_staff_day(self):
@@ -1822,17 +1951,6 @@ class ClassLocationAdminAttendanceStatsTest(TestCase):
             getattr(academic_qs.get(pk=self.location.pk), "_attendance_hits_period"),
             1,
         )
-
-    def test_period_filter_uses_active_admin_theme_template(self):
-        from django.template.loader import get_template
-
-        self.assertEqual(
-            ClassLocationAdmin.AttendancePeriodFilter.template,
-            "admin/attendance_period_filter.html",
-        )
-        template = get_template("admin/attendance_period_filter.html")
-        self.assertIn("Применить даты", cast(Any, template).template.source)
-        self.assertIn("cloc-period-apply", cast(Any, template).template.source)
 
 
 class PublicHolidayAdminInitialDataTest(SimpleTestCase):

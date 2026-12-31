@@ -21,12 +21,10 @@ from typing import (
 
 from cryptography.fernet import Fernet
 from django.conf import settings
-from django.contrib.admin import SimpleListFilter
 from django.core.mail import send_mail
 from django.urls import reverse
 from django.utils import timezone
 from django.utils.html import format_html
-from django.utils.translation import gettext_lazy as _
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
@@ -289,84 +287,6 @@ def format_duration(duration_seconds):
         minutes = (duration_seconds % 3600) // 60
         seconds = duration_seconds % 60
         return f"{hours:.0f} hour(s) {minutes:.0f} minute(s) {seconds:.2f} seconds"
-
-
-class HierarchicalDepartmentFilter(SimpleListFilter):
-    """Иерархия от головного отдела к листьям; dept_name_q сужает список (GET-параметр)."""
-
-    title = _("Department")
-    parameter_name = "staff_department"
-    _lookups_cache_ttl = 600
-
-    def _lookups_cache_key(self, request) -> str:
-        from hashlib import md5
-
-        q = (request.GET.get("dept_name_q") or "").strip()
-        if not q:
-            return "hierarchical_dept_filter_tree_v2"
-        h = md5(q.encode("utf-8")).hexdigest()[:16]
-        return f"hierarchical_dept_filter_tree_v2_q_{h}"
-
-    def lookups(self, request, model_admin):
-        from django.core.cache import cache
-
-        cache_key = self._lookups_cache_key(request)
-        lookup_list = cache.get(cache_key)
-        if lookup_list is not None:
-            return lookup_list
-
-        base = models.ChildDepartment.objects.only("id", "name", "parent_id")
-        dept_q = (request.GET.get("dept_name_q") or "").strip()
-        if dept_q:
-            match_ids = set(base.filter(name__icontains=dept_q).values_list("id", flat=True))
-            if not match_ids:
-                lookup_list = []
-                cache.set(cache_key, lookup_list, self._lookups_cache_ttl)
-                return lookup_list
-            parent_by_id = dict(models.ChildDepartment.objects.values_list("id", "parent_id"))
-            needed = set(match_ids)
-            for mid in list(match_ids):
-                pid = parent_by_id.get(mid)
-                while pid and pid not in needed:
-                    needed.add(pid)
-                    pid = parent_by_id.get(pid)
-            qs = base.filter(id__in=needed)
-        else:
-            qs = base
-
-        by_parent = defaultdict(list)
-        for d in qs:
-            by_parent[d.parent_id].append(d)
-        for children in by_parent.values():
-            children.sort(key=lambda x: (x.name or "").lower())
-
-        lookup_list = self._walk_tree(by_parent, None, 0)
-        cache.set(cache_key, lookup_list, self._lookups_cache_ttl)
-        return lookup_list
-
-    def _walk_tree(self, by_parent, parent_id, level: int):
-        choices = []
-        for dept in by_parent.get(parent_id, []):
-            indent = "—" * level
-            choices.append((dept.id, f"{indent} {dept.name}"))
-            choices.extend(self._walk_tree(by_parent, dept.id, level + 1))
-        return choices
-
-    def queryset(self, request, queryset):
-        if self.value():
-            cache_key = f"dept_descendants_{self.value()}"
-            from django.core.cache import cache
-
-            descendant_ids = cache.get(cache_key)
-            if descendant_ids is None:
-                try:
-                    department = models.ChildDepartment.objects.only("id").get(pk=self.value())
-                except models.ChildDepartment.DoesNotExist:
-                    return queryset
-                descendant_ids = set(department.subtree_ids())
-                cache.set(cache_key, descendant_ids, self._lookups_cache_ttl)
-            return queryset.filter(staff__department__in=descendant_ids)
-        return queryset
 
 
 class APIKeyUtility:
