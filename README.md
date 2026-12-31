@@ -221,7 +221,7 @@ SKUD device roles are assigned by a person in "Устройства СКУД". T
 
 - Weights auto-download to `~/.cache/huggingface` (~1.7 GB).
 - `PHOTO_PAD_TORCH_THREADS` (`4`, in `settings.py`): torch threads per process for CLIP on CPU. The uvicorn unit sets `OMP_NUM_THREADS=1`, which left PAD on one core; 4 threads made it ~3.2× faster.
-- Head lives in `backend/models/pad_clip_head.json`. Retrain with `python manage.py train_photo_pad` (Celery beat weekly, re-scores the open review queue).
+- Head lives in `backend/models/pad_clip_head.json`. Retrain with `python manage.py train_photo_pad` (Celery beat nightly, full run on Sundays; re-scores marks without an operator verdict). A head that misses, accuses or sends to review more than the limits in the command is not written, the current one stays. The replaced head is kept in `pad_clip_head.prev.json`; to roll back, copy it over `pad_clip_head.json`.
 - Embeddings are cached in `backend/models/pad_clip_embeddings.npz` (gitignored) so labels survive photo deletion.
 - On a new server: `bash backend/scripts/sync_ml_models.sh user@host:/path/to/backend`.
 

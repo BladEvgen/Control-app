@@ -290,7 +290,7 @@ class FacePadPublicDecisionTests(SimpleTestCase):
             self.assertEqual(pad_public_decision_from_result(pad), expected, status)
 
 
-class NightProbeQualityTests(SimpleTestCase):
+class NightProbeQualityTests(TestCase):
     """A dark (night) selfie with a detectable face must not fail probe quality."""
 
     def test_dark_face_passes_quality(self) -> None:
@@ -380,7 +380,7 @@ class FaceEngineDetectRetryTests(SimpleTestCase):
         self.assertAlmostEqual(float(dets[0, 14]), 0.9, places=5)
 
 
-class VerifyDecisionLogTests(SimpleTestCase):
+class VerifyDecisionLogTests(TestCase):
     """Every verify decision is one face_lab.log line (data on rejected frames)."""
 
     def test_one_log_line_per_decision(self) -> None:

@@ -301,9 +301,8 @@ const isManualVerdictActionDisabled = (
   const manualVerdict = photo.photoManualVerdict ?? "none";
   if (manualVerdict === "suspicious") return action === "manual_suspicious";
   if (manualVerdict === "clean") return action === "manual_clean";
-  const effectiveStatus = resolvePhotoEffectiveStatus(photo);
-  if (effectiveStatus === "suspicious") return action === "manual_suspicious";
-  if (effectiveStatus === "clean") return action === "manual_clean";
+  if (resolvePhotoEffectiveStatus(photo) === "clean")
+    return action === "manual_clean";
   return false;
 };
 

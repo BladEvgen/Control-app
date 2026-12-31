@@ -1,9 +1,14 @@
 import datetime
+import io
 import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any, cast
+from unittest.mock import patch
 
 import numpy as np
 from django.contrib.auth import get_user_model
+from django.core.management import call_command
 from django.test import SimpleTestCase, TestCase
 from django.utils import timezone
 
@@ -13,6 +18,7 @@ from monitoring_app.pad_diagnostics import (
     build_pad_diagnostic_payload,
 )
 from monitoring_app.photo_pad import (
+    EMBED_DIM,
     STATUS_CLEAN,
     STATUS_REVIEW,
     STATUS_SUSPICIOUS,
@@ -329,8 +335,6 @@ class PadRescoreCachedTests(TestCase):
     """Weekly retrain re-scores cached photos in bulk, never operator-judged rows."""
 
     def test_rescore_skips_manual_and_sets_verdicts(self):
-        from unittest.mock import patch
-
         from monitoring_app.management.commands import train_photo_pad
 
         staff = cast(Any, Staff).objects.create(pin="S700700S", name="Pad", surname="Bulk")
@@ -386,3 +390,136 @@ class PadNightlyRefitTests(TestCase):
             set(train_photo_pad.weak_negative_ids(set(), cache, 10, False)), {cached.id, fresh.id}
         )
         self.assertEqual(train_photo_pad.weak_negative_ids({cached.id}, cache, 10, True), [])
+
+    def test_marks_judged_not_by_picture_do_not_train_the_model(self):
+        from monitoring_app.management.commands import train_photo_pad
+        from monitoring_app.tasks import CAPTURE_VERDICT_VERSION
+
+        la = cast(Any, LessonAttendance)
+        staff = cast(Any, Staff).objects.create(pin="S700702S", name="Pad", surname="Labels")
+
+        def mark(verdict, **extra):
+            return la.objects.create(
+                staff=staff,
+                tutor_id=1,
+                tutor="Tutor",
+                first_in=timezone.now(),
+                latitude=43.24,
+                longitude=76.95,
+                date_at=datetime.date.today(),
+                photo_manual_verdict=verdict,
+                **extra,
+            ).id
+
+        clean, suspicious = la.PHOTO_MANUAL_VERDICT_CLEAN, la.PHOTO_MANUAL_VERDICT_SUSPICIOUS
+        mark(clean, source=la.SOURCE_COMMANDER)
+        mark(suspicious, photo_spoof_model_version=CAPTURE_VERDICT_VERSION)
+        live = mark(clean, source="dot.medkrmu.kz")
+        spoof = mark(suspicious, source="IP 203.0.113.7, dot.medkrmu.kz")
+
+        self.assertEqual(train_photo_pad.operator_labels(), {live: (0, 1.0), spoof: (1, 1.0)})
+
+    def test_only_near_certain_auto_spoofs_train_the_model(self):
+        from monitoring_app.management.commands import train_photo_pad
+        from monitoring_app.photo_pad import PAD_MODEL_VERSION
+        from monitoring_app.tasks import CAPTURE_VERDICT_VERSION
+
+        la = cast(Any, LessonAttendance)
+        staff = cast(Any, Staff).objects.create(pin="S700703S", name="Pad", surname="Auto")
+
+        def mark(**extra):
+            fields = {
+                "photo_spoof_status": la.PHOTO_SPOOF_STATUS_SUSPICIOUS,
+                "photo_spoof_model_version": PAD_MODEL_VERSION,
+                "photo_spoof_score": 0.99,
+                **extra,
+            }
+            return la.objects.create(
+                staff=staff,
+                tutor_id=1,
+                tutor="Tutor",
+                first_in=timezone.now(),
+                latitude=43.24,
+                longitude=76.95,
+                date_at=datetime.date.today(),
+                **fields,
+            ).id
+
+        sure = mark()
+        mark(photo_spoof_score=0.96)
+        mark(photo_spoof_model_version=CAPTURE_VERDICT_VERSION)
+        mark(photo_spoof_model_version="pad_v12")
+        mark(photo_manual_verdict=la.PHOTO_MANUAL_VERDICT_CLEAN)
+        mark(photo_spoof_status=la.PHOTO_SPOOF_STATUS_REVIEW)
+
+        self.assertEqual(train_photo_pad.auto_spoof_ids(), [sure])
+
+
+class PadHeadGateTests(TestCase):
+    """A nightly head goes live only when it is good enough; the replaced one is kept."""
+
+    def _train(self, folder: Path, live_center: float) -> str:
+        from monitoring_app.management.commands import train_photo_pad
+
+        rng = np.random.default_rng(0)
+        la = cast(Any, LessonAttendance)
+        cache = {}
+        for i in range(60):
+            spoof = i % 2
+            staff = cast(Any, Staff).objects.create(
+                pin=f"S71{live_center}{i}", name="Pad", surname="Gate"
+            )
+            mark = la.objects.create(
+                staff=staff,
+                tutor_id=1,
+                tutor="Tutor",
+                first_in=timezone.now(),
+                latitude=43.24,
+                longitude=76.95,
+                date_at=datetime.date.today(),
+                photo_manual_verdict=(
+                    la.PHOTO_MANUAL_VERDICT_SUSPICIOUS if spoof else la.PHOTO_MANUAL_VERDICT_CLEAN
+                ),
+            )
+            center = 1.0 if spoof else live_center
+            cache[mark.id] = rng.normal(center, 0.1, EMBED_DIM).astype(np.float32)
+        train_photo_pad.save_cache(folder / "pad_clip_embeddings.npz", cache)
+        out = io.StringIO()
+        with (
+            patch.object(train_photo_pad, "models_dir", return_value=folder),
+            patch.object(train_photo_pad, "head_path", return_value=folder / "pad_clip_head.json"),
+            patch.object(train_photo_pad, "rescore_cached", return_value=0) as rescore,
+        ):
+            call_command("train_photo_pad", labels_only=True, stdout=out)
+        self.rescored = rescore.called
+        return out.getvalue()
+
+    def test_good_head_replaces_the_current_one_and_keeps_it_for_rollback(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "pad_clip_head.json").write_text('{"old": true}')
+            self._train(folder, live_center=-1.0)
+            head = json.loads((folder / "pad_clip_head.json").read_text())
+            self.assertEqual((head["n_spoof"], head["n_live"]), (30, 30))
+            self.assertLess(head["t_clean"], head["t_suspicious"])
+            self.assertEqual((folder / "pad_clip_head.prev.json").read_text(), '{"old": true}')
+            self.assertTrue(self.rescored)
+
+    def test_bad_head_is_not_written(self):
+        with TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / "pad_clip_head.json").write_text('{"old": true}')
+            with self.assertLogs(
+                "monitoring_app.management.commands.train_photo_pad", level="WARNING"
+            ):
+                self._train(folder, live_center=1.0)
+            self.assertEqual((folder / "pad_clip_head.json").read_text(), '{"old": true}')
+            self.assertFalse(self.rescored)
+
+    def test_each_limit_blocks_a_worse_head(self):
+        from monitoring_app.management.commands.train_photo_pad import quality_problem
+
+        self.assertEqual(quality_problem(0.025, 0.0003, 0.002), "")
+        self.assertIn("misses", quality_problem(0.06, 0.0, 0.0))
+        self.assertIn("accuses", quality_problem(0.0, 0.001, 0.0))
+        self.assertIn("review", quality_problem(0.0, 0.0, 0.01))
